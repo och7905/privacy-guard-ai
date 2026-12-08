@@ -4,6 +4,8 @@ outputs/
 
 # Local security vault, auth sessions, cookies & secrets
 local_vault/
+_zip_staging/
+_zip_staging*/
 models/
 *.onnx
 *.pt
