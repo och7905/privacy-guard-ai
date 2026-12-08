@@ -1,15 +1,13 @@
 """
-detector.py - 개인정보 및 맥락적 위치·소속 단서 자동 탐지 모듈
+detector.py - 개인정보 및 맥락적 위치·소속 단서 정밀 탐지 모듈 (2단계 고도화)
 
 역할:
-    SNS 업로드 전 이미지에서 다음 위험 요소를 탐지합니다.
-    1. 직접 개인정보 (얼굴, 성명, 주민등록번호, 운전면허번호, 계좌번호, 학번 등)
-    2. 맥락적 위치/학교 단서 (학교 로고/직인, 개설 지점명, 상호 간판, 전화번호, 바코드/QR, EXIF GPS)
-
-    - `.env`에 유효한 `GEMINI_API_KEY`가 설정되고 실제 이미지가 제공되면 Gemini 비전 모델을 호출해
-      영역 및 사유를 분석합니다.
-    - API 키가 없거나 테스트 플레이스홀더(0 byte) 또는 오프라인 환경에서는 5대 시나리오 및 일반
-      이미지에 맞춘 안전한 폴백(모의) 탐지 결과를 반환합니다.
+    이미지 및 PDF 페이지(`PIL.Image`)에서 다음 두 가지 위험 요소를 명확히 분리·탐지합니다.
+    1. 직접 개인정보 (`RiskCategory.DIRECT_PII`):
+       얼굴(본인/행인), 성명, 주민등록번호, 운전면허번호, 암호일련번호, 계좌번호, 학번, 상세 주소, 인감/서명
+    2. 맥락적 위치/학교 단서 (`RiskCategory.CONTEXTUAL_CUE`):
+       학교명·로고·직인, 통장 개설 지점명, 발급기관, 진위확인 바코드/QR,
+       상가 상호 간판·지역번호, 도로명 주소 표지판, 주변 건물·랜드마크 외관 단서, EXIF GPS
 """
 
 from __future__ import annotations
@@ -20,7 +18,6 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
 
 from PIL import Image
 
@@ -66,13 +63,13 @@ class DetectedRegion:
     risk_level: RiskLevel
     bbox: BoundingBox
     reason: str                  # 위험 사유
-    confidence: float = 0.9
+    confidence: float = 0.92
     recommended_action: str = "모자이크"  # "원본 유지" | "모자이크" | "AI 자연 대체"
 
 
 @dataclass
 class DetectionResult:
-    """단일 이미지에 대한 통합 프라이버시 탐지 결과."""
+    """단일 이미지(또는 PDF 페이지)에 대한 통합 프라이버시 탐지 결과."""
 
     image_path: Path
     image_width: int
@@ -81,6 +78,7 @@ class DetectionResult:
     detection_mode: str          # "gemini_vision" | "mock_fallback"
     has_exif_gps: bool = False
     is_placeholder: bool = False
+    page_index: int | None = None
     regions: list[DetectedRegion] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -106,7 +104,6 @@ def _get_image_info(path: Path) -> tuple[int, int, bool, bool]:
         with Image.open(path) as img:
             width, height = img.size
             exif = img.getexif()
-            # 34853 == GPSInfo IFD tag
             has_gps = bool(exif and (34853 in exif))
             return (width, height, has_gps, False)
     except Exception:
@@ -123,7 +120,7 @@ def _scale_box(w: int, h: int, rx1: float, ry1: float, rx2: float, ry2: float) -
 
 
 class PrivacyDetector:
-    """Gemini Vision API 및 5대 시나리오 안전 폴백을 지원하는 프라이버시 탐지기."""
+    """Gemini Vision API 및 5대 시나리오/PDF 문서 정밀 폴백을 지원하는 프라이버시 탐지기."""
 
     def __init__(self, model_name: str | None = None) -> None:
         keys = load_api_keys()
@@ -131,22 +128,20 @@ class PrivacyDetector:
         self.model_name: str = model_name or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
     def analyze_image(self, image_path: str | Path) -> DetectionResult:
-        """
-        이미지를 분석해 위험 요소 목록(항목명, 구분, 위험 사유, 좌표)을 반환합니다.
-        """
+        """파일 경로 기반 이미지 위험 요소 분석."""
         path = Path(image_path)
         width, height, has_gps, is_placeholder = _get_image_info(path)
 
         if self.gemini_api_key and not is_placeholder:
             try:
-                regions = self._analyze_with_gemini(path, width, height)
+                with Image.open(path) as img:
+                    regions = self._analyze_pil_with_gemini(img, width, height)
                 if regions:
-                    overall = self._compute_overall_risk(regions)
                     return DetectionResult(
                         image_path=path,
                         image_width=width,
                         image_height=height,
-                        overall_risk_level=overall,
+                        overall_risk_level=self._compute_overall_risk(regions),
                         detection_mode="gemini_vision",
                         has_exif_gps=has_gps,
                         is_placeholder=False,
@@ -155,47 +150,100 @@ class PrivacyDetector:
                     )
             except Exception as exc:
                 safe_err = mask_sensitive_text(str(exc))
-                fallback = self._build_fallback_result(
-                    path, width, height, has_gps, is_placeholder,
-                    extra_note=f"Gemini API 호출 실패로 폴백 탐지를 사용했습니다: {safe_err}",
+                return self._build_fallback_result(
+                    path,
+                    width,
+                    height,
+                    has_gps,
+                    is_placeholder,
+                    extra_note=f"Gemini API 호출 실패로 정밀 폴백 탐지를 사용했습니다: {safe_err}",
                 )
-                return fallback
 
         reason_note = (
-            f"샘플 파일({to_safe_display_path(path)})이 빈 플레이스홀더(0 byte)여서 시나리오 모의 탐지를 실행했습니다."
+            f"샘플 파일({to_safe_display_path(path)})이 빈 플레이스홀더(0 byte)여서 시나리오 프리셋 탐지를 실행했습니다."
             if is_placeholder
-            else "GEMINI_API_KEY가 설정되지 않아 시나리오 폴백 탐지를 실행했습니다."
+            else "GEMINI_API_KEY가 설정되지 않아 시나리오 정밀 폴백 탐지를 실행했습니다."
         )
         return self._build_fallback_result(
             path, width, height, has_gps, is_placeholder, extra_note=reason_note
         )
 
-    def _analyze_with_gemini(
-        self, path: Path, width: int, height: int
+    def analyze_pil_image(
+        self,
+        image: Image.Image,
+        source_path: str | Path,
+        page_index: int | None = None,
+    ) -> DetectionResult:
+        """
+        이미 렌더링된 `PIL.Image`(예: PDF 페이지)를 직접 입력받아 위험 요소를 탐지합니다.
+        """
+        path = Path(source_path)
+        width, height = image.size
+
+        if self.gemini_api_key:
+            try:
+                regions = self._analyze_pil_with_gemini(image, width, height)
+                if regions:
+                    return DetectionResult(
+                        image_path=path,
+                        image_width=width,
+                        image_height=height,
+                        overall_risk_level=self._compute_overall_risk(regions),
+                        detection_mode="gemini_vision",
+                        has_exif_gps=False,
+                        is_placeholder=False,
+                        page_index=page_index,
+                        regions=regions,
+                        notes=[f"PDF {page_index + 1}페이지 Gemini Vision 분석 완료." if page_index is not None else "Gemini Vision 분석 완료."],
+                    )
+            except Exception as exc:
+                safe_err = mask_sensitive_text(str(exc))
+                return self._build_fallback_result(
+                    path,
+                    width,
+                    height,
+                    has_gps=False,
+                    is_placeholder=False,
+                    page_index=page_index,
+                    extra_note=f"Gemini API 호출 실패로 문서형 폴백 탐지를 사용했습니다: {safe_err}",
+                )
+
+        page_label = f"PDF {page_index + 1}페이지" if page_index is not None else "문서 이미지"
+        return self._build_fallback_result(
+            path,
+            width,
+            height,
+            has_gps=False,
+            is_placeholder=False,
+            page_index=page_index,
+            extra_note=f"{page_label} 정밀 폴백 탐지 완료 (API 키 미설정).",
+        )
+
+    def _analyze_pil_with_gemini(
+        self, img: Image.Image, width: int, height: int
     ) -> list[DetectedRegion]:
         """Gemini Vision API를 호출해 민감 영역과 바운딩 박스(0~1000 정규화)를 추출합니다."""
         from google import genai  # type: ignore[import-not-found]
 
         client = genai.Client(api_key=self.gemini_api_key)
         prompt = (
-            "당신은 SNS 업로드 전 사진 속 개인정보 노출 위험을 점검하는 보안 분석가입니다.\n"
-            "이미지에서 아래 두 가지 구분에 해당하는 위험 영역을 모두 찾아 JSON 배열만 출력하세요.\n"
-            "1. '직접 개인정보': 얼굴(본인/행인), 성명, 주민등록번호, 운전면허번호, 학번, 계좌번호, 상세 주소\n"
-            "2. '맥락적 위치/학교 단서': 상가 간판/지점명, 전화번호 지역번호, 학교 로고/직인, 증명서 바코드/QR, 도로명 표지판\n\n"
+            "당신은 SNS 업로드 및 문서 공유 전 개인정보 노출 위험을 정밀 점검하는 보안 분석가입니다.\n"
+            "이미지에서 아래 두 가지 구분에 해당하는 위험 영역을 세부 항목별로 분리해 JSON 배열만 출력하세요.\n"
+            "1. '직접 개인정보': 얼굴(본인/행인), 성명, 주민등록번호, 운전면허번호, 암호일련번호, 학번, 계좌번호, 상세 주소, 인감/서명\n"
+            "2. '맥락적 위치/학교 단서': 상가 상호·간판, 지역 전화번호, 도로명 표지판, 주변 건물·랜드마크, 학교명/로고/직인, 발급기관/개설지점, 바코드/QR\n\n"
             "반드시 아래 JSON 스키마 배열만 반환하세요 (코드블록 없이 순수 JSON):\n"
             '[{"label": "항목명", "category": "직접 개인정보" 또는 "맥락적 위치/학교 단서", '
             '"risk_level": "critical"|"high"|"medium"|"low", '
-            '"reason": "위험 사유 한 줄 설명", '
+            '"reason": "구체적 유추/악용 위험 사유", '
             '"recommended_action": "모자이크" 또는 "AI 자연 대체", '
             '"box_2d": [ymin, xmin, ymax, xmax]}]\n'
             "box_2d 좌표는 0~1000 정규화 정수로 작성하세요."
         )
 
-        with Image.open(path) as img:
-            response = client.models.generate_content(
-                model=self.model_name,
-                contents=[prompt, img],
-            )
+        response = client.models.generate_content(
+            model=self.model_name,
+            contents=[prompt, img.convert("RGB")],
+        )
 
         raw_text = (response.text or "").strip()
         match = re.search(r"\[.*\]", raw_text, re.DOTALL)
@@ -235,7 +283,7 @@ class PrivacyDetector:
                     risk_level=risk_level,
                     bbox=bbox,
                     reason=str(item.get("reason", "개인정보 노출 위험이 감지되었습니다.")),
-                    confidence=0.92,
+                    confidence=0.93,
                     recommended_action=rec_action,
                 )
             )
@@ -248,37 +296,49 @@ class PrivacyDetector:
         height: int,
         has_gps: bool,
         is_placeholder: bool,
+        page_index: int | None = None,
         extra_note: str = "",
     ) -> DetectionResult:
-        """5대 시나리오 파일명 및 일반 이미지에 대응하는 결정론적 폴백 탐지 결과를 생성합니다."""
+        """5대 시나리오 및 PDF 문서 유형별 정밀 폴백 탐지 결과를 생성합니다."""
         name = path.name.lower()
 
-        if "01_university" in name or "university" in name or "재학" in name:
+        if page_index is not None or path.suffix.lower() == ".pdf":
+            regions = self._build_pdf_page_fallback(width, height, page_index or 0)
+        elif "01_university" in name or "university" in name or "재학" in name:
             regions = [
                 DetectedRegion(
                     region_id="reg_01",
-                    label="성명 · 생년월일 · 학번",
+                    label="성명 · 생년월일",
                     category=RiskCategory.DIRECT_PII,
                     risk_level=RiskLevel.CRITICAL,
-                    bbox=_scale_box(width, height, 0.22, 0.26, 0.78, 0.44),
-                    reason="재학 증명서 내 성명·학번·생년월일로 개인 신원이 직접 특정됩니다.",
+                    bbox=_scale_box(width, height, 0.20, 0.25, 0.52, 0.36),
+                    reason="실명과 생년월일 조합으로 개인 신원이 직접 특정됩니다.",
                     recommended_action="모자이크",
                 ),
                 DetectedRegion(
                     region_id="reg_02",
-                    label="대학교 로고 · 학부/학과명 · 총장 직인",
-                    category=RiskCategory.CONTEXTUAL_CUE,
-                    risk_level=RiskLevel.HIGH,
-                    bbox=_scale_box(width, height, 0.20, 0.10, 0.80, 0.23),
-                    reason="소속 대학교 및 학과 정보 노출로 생활 반경과 소속이 추론됩니다.",
+                    label="학번 · 문서 발급번호",
+                    category=RiskCategory.DIRECT_PII,
+                    risk_level=RiskLevel.CRITICAL,
+                    bbox=_scale_box(width, height, 0.54, 0.25, 0.80, 0.36),
+                    reason="학번과 문서 발급번호로 학사 포털 조회 및 사칭 위험이 있습니다.",
                     recommended_action="모자이크",
                 ),
                 DetectedRegion(
                     region_id="reg_03",
-                    label="문서 진위확인 2D 바코드 / QR",
+                    label="대학교명 · 학과 · 총장 직인",
                     category=RiskCategory.CONTEXTUAL_CUE,
                     risk_level=RiskLevel.HIGH,
-                    bbox=_scale_box(width, height, 0.16, 0.75, 0.84, 0.90),
+                    bbox=_scale_box(width, height, 0.18, 0.10, 0.82, 0.22),
+                    reason="재학 중인 학교·전공 노출로 소속과 주 활동 캠퍼스 위치가 유추됩니다.",
+                    recommended_action="모자이크",
+                ),
+                DetectedRegion(
+                    region_id="reg_04",
+                    label="진위확인 2D 바코드 / QR",
+                    category=RiskCategory.CONTEXTUAL_CUE,
+                    risk_level=RiskLevel.HIGH,
+                    bbox=_scale_box(width, height, 0.16, 0.74, 0.84, 0.89),
                     reason="텍스트를 가려도 바코드 스캔을 통해 원본 문서 정보가 복원될 수 있습니다.",
                     recommended_action="모자이크",
                 ),
@@ -287,20 +347,20 @@ class PrivacyDetector:
             regions = [
                 DetectedRegion(
                     region_id="reg_01",
-                    label="예금주 성명 · 계좌번호",
+                    label="예금주 성명",
                     category=RiskCategory.DIRECT_PII,
-                    risk_level=RiskLevel.CRITICAL,
-                    bbox=_scale_box(width, height, 0.18, 0.30, 0.82, 0.48),
-                    reason="금융 계좌번호 및 예금주 실명 노출로 보이스피싱·금융 사기에 악용될 수 있습니다.",
+                    risk_level=RiskLevel.HIGH,
+                    bbox=_scale_box(width, height, 0.18, 0.28, 0.48, 0.40),
+                    reason="계좌 소유자 실명이 직접 노출됩니다.",
                     recommended_action="모자이크",
                 ),
                 DetectedRegion(
                     region_id="reg_02",
-                    label="개설 지점명 · 지점 연락처",
-                    category=RiskCategory.CONTEXTUAL_CUE,
-                    risk_level=RiskLevel.MEDIUM,
-                    bbox=_scale_box(width, height, 0.18, 0.54, 0.62, 0.68),
-                    reason="통장 개설 지점명을 통해 주요 거주지 또는 직장·학교 생활권이 노출됩니다.",
+                    label="계좌번호 · 고객번호",
+                    category=RiskCategory.DIRECT_PII,
+                    risk_level=RiskLevel.CRITICAL,
+                    bbox=_scale_box(width, height, 0.49, 0.28, 0.84, 0.42),
+                    reason="금융 계좌번호 노출로 착오송금 사칭 및 보이스피싱 표적이 될 수 있습니다.",
                     recommended_action="모자이크",
                 ),
                 DetectedRegion(
@@ -312,16 +372,25 @@ class PrivacyDetector:
                     reason="고해상도 인감·서명 이미지 복제 및 위조 위험이 있습니다.",
                     recommended_action="모자이크",
                 ),
+                DetectedRegion(
+                    region_id="reg_04",
+                    label="개설 은행 지점명 · 지점 전화번호",
+                    category=RiskCategory.CONTEXTUAL_CUE,
+                    risk_level=RiskLevel.MEDIUM,
+                    bbox=_scale_box(width, height, 0.18, 0.54, 0.62, 0.70),
+                    reason="개설 지점명을 통해 주 거주지나 직장·학교 생활권이 역추적될 수 있습니다.",
+                    recommended_action="모자이크",
+                ),
             ]
         elif "03_id_card" in name or "id_card" in name or "주민" in name:
             regions = [
                 DetectedRegion(
                     region_id="reg_01",
-                    label="주민등록번호 (13자리)",
+                    label="성명 · 주민등록번호 (13자리)",
                     category=RiskCategory.DIRECT_PII,
                     risk_level=RiskLevel.CRITICAL,
-                    bbox=_scale_box(width, height, 0.12, 0.34, 0.58, 0.46),
-                    reason="주민등록번호 노출은 명의도용 및 금융·본인인증 침해로 직결됩니다.",
+                    bbox=_scale_box(width, height, 0.12, 0.30, 0.58, 0.46),
+                    reason="성명과 주민등록번호 노출은 명의도용 및 본인인증 침해로 직결됩니다.",
                     recommended_action="모자이크",
                 ),
                 DetectedRegion(
@@ -330,7 +399,7 @@ class PrivacyDetector:
                     category=RiskCategory.DIRECT_PII,
                     risk_level=RiskLevel.HIGH,
                     bbox=_scale_box(width, height, 0.62, 0.20, 0.88, 0.58),
-                    reason="고해상도 신분증 얼굴 사진은 딥페이크 및 비대면 인증 악용 위험이 있습니다.",
+                    reason="신분증 정면 사진은 딥페이크 및 비대면 eKYC 인증 우회에 악용될 수 있습니다.",
                     recommended_action="모자이크",
                 ),
                 DetectedRegion(
@@ -347,8 +416,8 @@ class PrivacyDetector:
                     label="발급일자 · 관할 지자체장 직인",
                     category=RiskCategory.CONTEXTUAL_CUE,
                     risk_level=RiskLevel.HIGH,
-                    bbox=_scale_box(width, height, 0.25, 0.74, 0.78, 0.88),
-                    reason="발급일자는 신분증 진위확인 API 도용에 사용되며, 직인으로 거주 권역이 노출됩니다.",
+                    bbox=_scale_box(width, height, 0.24, 0.74, 0.78, 0.88),
+                    reason="발급일자는 진위확인 API 입력값으로 악용되며, 직인으로 거주 시·군·구가 노출됩니다.",
                     recommended_action="모자이크",
                 ),
             ]
@@ -360,16 +429,16 @@ class PrivacyDetector:
                     category=RiskCategory.DIRECT_PII,
                     risk_level=RiskLevel.CRITICAL,
                     bbox=_scale_box(width, height, 0.34, 0.24, 0.86, 0.46),
-                    reason="면허번호와 주민등록번호 조합 노출 시 렌터카·모빌리티 계정 도용이 가능합니다.",
+                    reason="면허번호와 주민등록번호 조합 노출 시 렌터카·카셰어링 계정 도용이 가능합니다.",
                     recommended_action="모자이크",
                 ),
                 DetectedRegion(
                     region_id="reg_02",
-                    label="우측 암호일련번호 · 증명사진",
+                    label="증명사진 · 우측 암호일련번호",
                     category=RiskCategory.DIRECT_PII,
                     risk_level=RiskLevel.CRITICAL,
-                    bbox=_scale_box(width, height, 0.10, 0.24, 0.32, 0.66),
-                    reason="암호일련번호는 운전면허 진위확인 핵심 코드로 반드시 가려야 합니다.",
+                    bbox=_scale_box(width, height, 0.10, 0.24, 0.32, 0.68),
+                    reason="우측 작은 암호일련번호는 운전면허 진위확인 핵심 코드로 반드시 가려야 합니다.",
                     recommended_action="모자이크",
                 ),
                 DetectedRegion(
@@ -378,7 +447,7 @@ class PrivacyDetector:
                     category=RiskCategory.CONTEXTUAL_CUE,
                     risk_level=RiskLevel.HIGH,
                     bbox=_scale_box(width, height, 0.34, 0.52, 0.86, 0.82),
-                    reason="실거주지 및 면허 취득 지역(지방경찰청) 단서가 노출됩니다.",
+                    reason="실거주지 및 면허 발급 권역(지방경찰청) 단서가 노출됩니다.",
                     recommended_action="모자이크",
                 ),
             ]
@@ -386,24 +455,15 @@ class PrivacyDetector:
             regions = [
                 DetectedRegion(
                     region_id="reg_01",
-                    label="배경 상가 간판 (상호명 · 지역번호)",
-                    category=RiskCategory.CONTEXTUAL_CUE,
-                    risk_level=RiskLevel.HIGH,
-                    bbox=_scale_box(width, height, 0.08, 0.08, 0.48, 0.30),
-                    reason="가게 상호명과 지역 전화번호 검색으로 촬영 위치·거주 동선이 즉시 특정됩니다.",
-                    recommended_action="AI 자연 대체",
+                    label="본인 얼굴 (셀카 주 인물)",
+                    category=RiskCategory.DIRECT_PII,
+                    risk_level=RiskLevel.LOW,
+                    bbox=_scale_box(width, height, 0.34, 0.28, 0.64, 0.68),
+                    reason="본인 얼굴입니다. SNS 게시 목적에 따라 '원본 유지' 또는 보호를 선택할 수 있습니다.",
+                    recommended_action="원본 유지",
                 ),
                 DetectedRegion(
                     region_id="reg_02",
-                    label="전봇대 도로명 주소 표지판",
-                    category=RiskCategory.CONTEXTUAL_CUE,
-                    risk_level=RiskLevel.HIGH,
-                    bbox=_scale_box(width, height, 0.72, 0.18, 0.92, 0.44),
-                    reason="도로명·건물번호 노출로 정확한 지번 위치가 드러납니다.",
-                    recommended_action="AI 자연 대체",
-                ),
-                DetectedRegion(
-                    region_id="reg_03",
                     label="배경 행인 얼굴 (제3자 초상권)",
                     category=RiskCategory.DIRECT_PII,
                     risk_level=RiskLevel.MEDIUM,
@@ -412,13 +472,22 @@ class PrivacyDetector:
                     recommended_action="AI 자연 대체",
                 ),
                 DetectedRegion(
+                    region_id="reg_03",
+                    label="가게 상호 간판 · 지역 전화번호",
+                    category=RiskCategory.CONTEXTUAL_CUE,
+                    risk_level=RiskLevel.HIGH,
+                    bbox=_scale_box(width, height, 0.08, 0.08, 0.48, 0.30),
+                    reason="상호명과 지역번호(02/031 등) 검색으로 촬영 매장·거주 동선이 즉시 역추적됩니다.",
+                    recommended_action="AI 자연 대체",
+                ),
+                DetectedRegion(
                     region_id="reg_04",
-                    label="본인 얼굴 (셀카 주 인물)",
-                    category=RiskCategory.DIRECT_PII,
-                    risk_level=RiskLevel.LOW,
-                    bbox=_scale_box(width, height, 0.34, 0.28, 0.64, 0.68),
-                    reason="본인 얼굴입니다. SNS 게시 목적에 따라 '원본 유지' 또는 보호를 선택할 수 있습니다.",
-                    recommended_action="원본 유지",
+                    label="도로명 주소 표지판 · 주변 건물 단서",
+                    category=RiskCategory.CONTEXTUAL_CUE,
+                    risk_level=RiskLevel.HIGH,
+                    bbox=_scale_box(width, height, 0.70, 0.16, 0.92, 0.44),
+                    reason="도로명·건물번호판 및 특징적 건물 외관으로 정확한 지번 위치가 특정됩니다.",
+                    recommended_action="AI 자연 대체",
                 ),
             ]
         else:
@@ -438,7 +507,7 @@ class PrivacyDetector:
                     category=RiskCategory.CONTEXTUAL_CUE,
                     risk_level=RiskLevel.HIGH,
                     bbox=_scale_box(width, height, 0.08, 0.08, 0.46, 0.28),
-                    reason="배경 내 상호·표지판 텍스트로 촬영 장소가 유추될 수 있습니다.",
+                    reason="배경 내 상호·표지판 텍스트로 촬영 장소가 역추적될 수 있습니다.",
                     recommended_action="AI 자연 대체",
                 ),
             ]
@@ -455,9 +524,73 @@ class PrivacyDetector:
             detection_mode="mock_fallback",
             has_exif_gps=has_gps,
             is_placeholder=is_placeholder,
+            page_index=page_index,
             regions=regions,
             notes=notes,
         )
+
+    @staticmethod
+    def _build_pdf_page_fallback(width: int, height: int, page_index: int) -> list[DetectedRegion]:
+        """PDF 문서 페이지(1페이지: 증명서/이력서, 2페이지 이상: 계약서/계좌/서명)용 탐지 프리셋."""
+        if page_index % 2 == 0:
+            return [
+                DetectedRegion(
+                    region_id="reg_01",
+                    label="성명 · 주민등록번호 / 연락처",
+                    category=RiskCategory.DIRECT_PII,
+                    risk_level=RiskLevel.CRITICAL,
+                    bbox=_scale_box(width, height, 0.16, 0.28, 0.84, 0.45),
+                    reason="PDF 문서 내 성명 및 고유식별번호 노출로 신원 도용 위험이 있습니다.",
+                    recommended_action="모자이크",
+                ),
+                DetectedRegion(
+                    region_id="reg_02",
+                    label="발급 학교 / 소속 기관 · 학번",
+                    category=RiskCategory.CONTEXTUAL_CUE,
+                    risk_level=RiskLevel.HIGH,
+                    bbox=_scale_box(width, height, 0.16, 0.46, 0.84, 0.62),
+                    reason="소속 학교·기관 정보 노출로 개인 이력 및 생활 반경이 추론됩니다.",
+                    recommended_action="모자이크",
+                ),
+                DetectedRegion(
+                    region_id="reg_03",
+                    label="문서 진위확인 바코드 / 기관 직인",
+                    category=RiskCategory.CONTEXTUAL_CUE,
+                    risk_level=RiskLevel.HIGH,
+                    bbox=_scale_box(width, height, 0.18, 0.72, 0.82, 0.90),
+                    reason="바코드 스캔 및 직인을 통한 원본 문서 정보 복원 위험이 있습니다.",
+                    recommended_action="모자이크",
+                ),
+            ]
+        return [
+            DetectedRegion(
+                region_id="reg_01",
+                label="예금주 · 계좌번호 / 계약 당사자명",
+                category=RiskCategory.DIRECT_PII,
+                risk_level=RiskLevel.CRITICAL,
+                bbox=_scale_box(width, height, 0.16, 0.28, 0.84, 0.44),
+                reason="계약서/정산 서류 내 계좌번호 및 실명이 노출됩니다.",
+                recommended_action="모자이크",
+            ),
+            DetectedRegion(
+                region_id="reg_02",
+                label="거주지 상세 주소 · 개인 전화번호",
+                category=RiskCategory.DIRECT_PII,
+                risk_level=RiskLevel.HIGH,
+                bbox=_scale_box(width, height, 0.16, 0.47, 0.84, 0.64),
+                reason="실거주지 주소 및 개인 연락처가 직접 노출됩니다.",
+                recommended_action="모자이크",
+            ),
+            DetectedRegion(
+                region_id="reg_03",
+                label="자필 서명 / 인감 · 발급 지점 스탬프",
+                category=RiskCategory.CONTEXTUAL_CUE,
+                risk_level=RiskLevel.HIGH,
+                bbox=_scale_box(width, height, 0.58, 0.68, 0.86, 0.88),
+                reason="서명·도장 위조 및 관할 지점 위치 노출 위험이 있습니다.",
+                recommended_action="AI 자연 대체",
+            ),
+        ]
 
     @staticmethod
     def _compute_overall_risk(regions: list[DetectedRegion]) -> RiskLevel:

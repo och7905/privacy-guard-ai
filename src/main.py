@@ -1,12 +1,18 @@
 """
-main.py - Privacy Guard AI 1단계 프로토타입 CustomTkinter 데스크톱 GUI
+main.py - Privacy Guard AI 2단계 프로토타입 CustomTkinter 데스크톱 GUI
 
 구성:
     - 창 크기: 1150x760
-    - 좌측 패널: `test_samples/` 5종 빠른 선택 버튼, 외부 이미지 열기, 위험 요소 탐지,
-      탐지 항목별(`직접 개인정보` vs `맥락적 위치/학교 단서`) 선택 컨트롤(`원본 유지`/`모자이크`/`AI 자연 대체`), 보정 실행
-    - 우측 메인: [원본 vs 보정 비교] 탭, [실제 SNS 피드 시연] 탭
-    - 하단 패널: 개인 경로/API 키가 마스킹되는 안전 로그 콘솔
+    - 좌측 패널:
+      * `test_samples/` 5종 빠른 선택 버튼 + 이미지/PDF 파일 열기(`*.jpg, *.png, *.webp, *.pdf`)
+      * 위험 요소 자동 탐지 실행
+      * 일괄 프리셋 버튼 3종: [전체 모자이크], [직접 개인정보만 가리기], [맥락적 위치 단서만 AI 자연 대체]
+      * 탐지 항목별 선택 컨트롤 (`원본 유지` / `모자이크` / `AI 자연 대체`)
+      * 선택 보정 실행 및 저장 (이미지는 PNG, PDF는 보정된 전체 페이지 병합 PDF로 저장)
+    - 우측 메인:
+      * 상단 우측 PDF 페이지 이동 컨트롤 (`◀ 이전`, `페이지 N / M`, `다음 ▶`)
+      * [원본 vs 보정 비교] 탭, [실제 SNS 피드 시연] 탭 (보안 리포트 배지 포함)
+    - 하단 패널: 개인 경로/API 키 자동 마스킹 안전 로그 콘솔
 """
 
 from __future__ import annotations
@@ -14,17 +20,16 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 from tkinter import filedialog
-from typing import Any
 
 import customtkinter as ctk
 from PIL import Image, ImageDraw
 
-# `python src/main.py` 직접 실행 시에도 `src.*` 임포트가 동작하도록 루트 경로 추가
 _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from src.detector import DetectionResult, PrivacyDetector, RiskCategory
+from src.doc_processor import DocumentProcessor, is_pdf_file
 from src.sanitizer import ImageSanitizer, SanitizeMode, SanitizeResult
 from src.security_manager import (
     TEST_SAMPLES_DIR,
@@ -46,13 +51,13 @@ QUICK_SAMPLES: tuple[tuple[str, str], ...] = (
 
 
 class PrivacyGuardApp(ctk.CTk):
-    """Privacy Guard AI 1단계 프로토타입 메인 데스크톱 애플리케이션."""
+    """Privacy Guard AI 2단계(이미지 + PDF) 프로토타입 메인 데스크톱 애플리케이션."""
 
     def __init__(self) -> None:
         super().__init__()
         ensure_isolated_dirs()
 
-        self.title("Privacy Guard AI - SNS 업로드 전 프라이버시 보안 프로토타입")
+        self.title("Privacy Guard AI - SNS · PDF 프라이버시 보안 프로토타입 (v2)")
         self.geometry("1150x760")
         self.minsize(1050, 700)
 
@@ -61,10 +66,18 @@ class PrivacyGuardApp(ctk.CTk):
 
         self.detector = PrivacyDetector()
         self.sanitizer = ImageSanitizer()
+        self.doc_processor = DocumentProcessor(dpi=180)
 
-        self.current_image_path: Path | None = None
-        self.current_detection: DetectionResult | None = None
+        self.current_file_path: Path | None = None
+        self.is_pdf_mode: bool = False
+        self.pdf_pages: list[Image.Image] = []
+        self.current_page_idx: int = 0
+        self.page_detections: dict[int, DetectionResult] = {}
+        self.page_modes: dict[int, dict[str, str]] = {}
+        self.page_after_images: dict[int, Image.Image] = {}
+
         self.current_sanitize: SanitizeResult | None = None
+        self.last_saved_pdf_path: Path | None = None
         self.current_before_img: Image.Image | None = None
         self.current_after_img: Image.Image | None = None
 
@@ -76,37 +89,36 @@ class PrivacyGuardApp(ctk.CTk):
         self._startup_security_check()
 
     def _build_ui(self) -> None:
-        self.grid_columnconfigure(0, weight=0, minsize=380)
+        self.grid_columnconfigure(0, weight=0, minsize=390)
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=0, minsize=135)
+        self.grid_rowconfigure(1, weight=0, minsize=130)
 
         # === 좌측 제어 패널 ===
-        left_frame = ctk.CTkFrame(self, width=380, corner_radius=10)
+        left_frame = ctk.CTkFrame(self, width=390, corner_radius=10)
         left_frame.grid(row=0, column=0, sticky="nsew", padx=(12, 6), pady=(12, 6))
         left_frame.grid_propagate(False)
         left_frame.grid_columnconfigure(0, weight=1)
-        left_frame.grid_rowconfigure(4, weight=1)
+        left_frame.grid_rowconfigure(5, weight=1)
 
-        title_lbl = ctk.CTkLabel(
+        ctk.CTkLabel(
             left_frame,
-            text="🛡️ Privacy Guard AI",
-            font=ctk.CTkFont(size=18, weight="bold"),
+            text="🛡️ Privacy Guard AI (이미지 + PDF)",
+            font=ctk.CTkFont(size=17, weight="bold"),
             anchor="w",
-        )
-        title_lbl.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+        ).grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
 
-        # 1) 테스트 샘플 빠른 선택 (5종) + 외부 파일 열기
+        # 1) 테스트 샘플 빠른 선택 (5종) + 이미지/PDF 열기
         sample_box = ctk.CTkFrame(left_frame, fg_color=("gray92", "gray18"), corner_radius=8)
-        sample_box.grid(row=1, column=0, sticky="ew", padx=12, pady=6)
+        sample_box.grid(row=1, column=0, sticky="ew", padx=12, pady=4)
         sample_box.grid_columnconfigure((0, 1), weight=1)
 
         ctk.CTkLabel(
             sample_box,
-            text="1. 시나리오 샘플 / 이미지 선택",
+            text="1. 시나리오 샘플 / 이미지·PDF 선택",
             font=ctk.CTkFont(size=12, weight="bold"),
             anchor="w",
-        ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(8, 4))
+        ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(6, 4))
 
         for idx, (label, filename) in enumerate(QUICK_SAMPLES):
             r = 1 + (idx // 2)
@@ -114,22 +126,22 @@ class PrivacyGuardApp(ctk.CTk):
             btn = ctk.CTkButton(
                 sample_box,
                 text=label,
-                height=28,
+                height=26,
                 font=ctk.CTkFont(size=11),
-                command=lambda fn=filename: self._select_sample_file(TEST_SAMPLES_DIR / fn),
+                command=lambda fn=filename: self._select_file(TEST_SAMPLES_DIR / fn),
             )
-            btn.grid(row=r, column=c, sticky="ew", padx=6, pady=3)
+            btn.grid(row=r, column=c, sticky="ew", padx=6, pady=2)
 
         browse_btn = ctk.CTkButton(
             sample_box,
-            text="📂 외부 이미지 열기",
-            height=28,
+            text="📂 이미지 / PDF 열기",
+            height=26,
             fg_color=("gray75", "gray30"),
             hover_color=("gray65", "gray38"),
             font=ctk.CTkFont(size=11),
-            command=self._browse_external_image,
+            command=self._browse_external_file,
         )
-        browse_btn.grid(row=3, column=1, sticky="ew", padx=6, pady=(3, 8))
+        browse_btn.grid(row=3, column=1, sticky="ew", padx=6, pady=(2, 6))
 
         self.selected_file_lbl = ctk.CTkLabel(
             left_frame,
@@ -138,47 +150,115 @@ class PrivacyGuardApp(ctk.CTk):
             text_color="gray",
             anchor="w",
         )
-        self.selected_file_lbl.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 4))
+        self.selected_file_lbl.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 2))
 
         # 2) 자동 탐지 버튼
         self.detect_btn = ctk.CTkButton(
             left_frame,
             text="🔍 위험 요소 자동 탐지 실행",
-            height=34,
+            height=32,
             font=ctk.CTkFont(size=13, weight="bold"),
-            command=self._run_detection,
+            command=self._run_detection_for_current_page,
         )
         self.detect_btn.grid(row=3, column=0, sticky="ew", padx=12, pady=4)
 
-        # 3) 탐지 영역별 선택 스크롤 프레임
+        # 3) 일괄 프리셋 버튼 3종 (2단계 요구사항)
+        preset_frame = ctk.CTkFrame(left_frame, fg_color="transparent")
+        preset_frame.grid(row=4, column=0, sticky="ew", padx=12, pady=(2, 2))
+        preset_frame.grid_columnconfigure((0, 1, 2), weight=1)
+
+        ctk.CTkButton(
+            preset_frame,
+            text="전체 모자이크",
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color=("gray75", "gray30"),
+            hover_color=("gray65", "gray38"),
+            command=lambda: self._apply_batch_preset("all_mosaic"),
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 3))
+
+        ctk.CTkButton(
+            preset_frame,
+            text="직접 개인정보만",
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color=("#DC2626", "#991B1B"),
+            hover_color=("#B91C1C", "#7F1D1D"),
+            command=lambda: self._apply_batch_preset("direct_only"),
+        ).grid(row=0, column=1, sticky="ew", padx=3)
+
+        ctk.CTkButton(
+            preset_frame,
+            text="위치단서만 AI대체",
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color=("#D97706", "#92400E"),
+            hover_color=("#B45309", "#78350F"),
+            command=lambda: self._apply_batch_preset("contextual_ai"),
+        ).grid(row=0, column=2, sticky="ew", padx=(3, 0))
+
+        # 4) 탐지 영역별 선택 스크롤 프레임
         self.regions_scroll = ctk.CTkScrollableFrame(
             left_frame,
             label_text="2. 탐지된 위험 요소 (항목별 보호 방식 선택)",
             label_font=ctk.CTkFont(size=12, weight="bold"),
         )
-        self.regions_scroll.grid(row=4, column=0, sticky="nsew", padx=12, pady=6)
+        self.regions_scroll.grid(row=5, column=0, sticky="nsew", padx=12, pady=4)
         self.regions_scroll.grid_columnconfigure(0, weight=1)
 
-        # 4) 보정 실행 버튼
+        # 5) 보정 실행 버튼
         self.sanitize_btn = ctk.CTkButton(
             left_frame,
             text="✨ 선택 보정 실행 및 저장",
-            height=36,
+            height=34,
             fg_color=("#16A34A", "#15803D"),
             hover_color=("#15803D", "#166534"),
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._run_sanitization,
         )
-        self.sanitize_btn.grid(row=5, column=0, sticky="ew", padx=12, pady=(4, 12))
+        self.sanitize_btn.grid(row=6, column=0, sticky="ew", padx=12, pady=(4, 10))
 
-        # === 우측 메인 비교 & SNS 피드 시연 탭 ===
+        # === 우측 메인 비교 & SNS 피드 시연 영역 ===
         right_frame = ctk.CTkFrame(self, corner_radius=10)
         right_frame.grid(row=0, column=1, sticky="nsew", padx=(6, 12), pady=(12, 6))
         right_frame.grid_columnconfigure(0, weight=1)
-        right_frame.grid_rowconfigure(0, weight=1)
+        right_frame.grid_rowconfigure(1, weight=1)
 
+        # 우측 상단 PDF 페이지 이동 컨트롤 바
+        top_bar = ctk.CTkFrame(right_frame, fg_color="transparent")
+        top_bar.grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 0))
+        top_bar.grid_columnconfigure(0, weight=1)
+
+        self.doc_type_lbl = ctk.CTkLabel(
+            top_bar,
+            text="미리보기 모드: 이미지",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            anchor="w",
+        )
+        self.doc_type_lbl.grid(row=0, column=0, sticky="w")
+
+        self.pdf_nav_frame = ctk.CTkFrame(top_bar, fg_color=("gray90", "gray20"), corner_radius=8)
+        self.pdf_nav_frame.grid(row=0, column=1, sticky="e")
+
+        self.prev_page_btn = ctk.CTkButton(
+            self.pdf_nav_frame, text="◀ 이전", width=60, height=26, command=self._prev_pdf_page
+        )
+        self.prev_page_btn.grid(row=0, column=0, padx=(4, 4), pady=3)
+
+        self.page_status_lbl = ctk.CTkLabel(
+            self.pdf_nav_frame, text="페이지 1 / 1", width=88, font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.page_status_lbl.grid(row=0, column=1, padx=4, pady=3)
+
+        self.next_page_btn = ctk.CTkButton(
+            self.pdf_nav_frame, text="다음 ▶", width=60, height=26, command=self._next_pdf_page
+        )
+        self.next_page_btn.grid(row=0, column=2, padx=(4, 4), pady=3)
+        self._update_pdf_nav_controls()
+
+        # 탭 뷰
         self.tabview = ctk.CTkTabview(right_frame)
-        self.tabview.grid(row=0, column=0, sticky="nsew", padx=10, pady=8)
+        self.tabview.grid(row=1, column=0, sticky="nsew", padx=10, pady=(2, 8))
 
         self.compare_tab = self.tabview.add("원본 vs 보정 비교")
         self.sns_tab = self.tabview.add("실제 SNS 피드 시연")
@@ -199,7 +279,7 @@ class PrivacyGuardApp(ctk.CTk):
             anchor="w",
         ).grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 2))
 
-        self.log_box = ctk.CTkTextbox(log_frame, height=96, font=ctk.CTkFont(size=11))
+        self.log_box = ctk.CTkTextbox(log_frame, height=92, font=ctk.CTkFont(size=11))
         self.log_box.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 8))
         self.log_box.configure(state="disabled")
 
@@ -207,7 +287,6 @@ class PrivacyGuardApp(ctk.CTk):
         self.compare_tab.grid_columnconfigure((0, 1), weight=1)
         self.compare_tab.grid_rowconfigure(1, weight=1)
 
-        # 상단 컨트롤 바
         ctrl_bar = ctk.CTkFrame(self.compare_tab, fg_color="transparent")
         ctrl_bar.grid(row=0, column=0, columnspan=2, sticky="ew", padx=6, pady=(2, 6))
         ctrl_bar.grid_columnconfigure(1, weight=1)
@@ -230,7 +309,6 @@ class PrivacyGuardApp(ctk.CTk):
         )
         self.output_status_lbl.grid(row=0, column=1, sticky="e")
 
-        # 좌측 원본 / 우측 보정 이미지 카드
         self.orig_preview_lbl = ctk.CTkLabel(
             self.compare_tab,
             text="원본 이미지가 여기에 표시됩니다.",
@@ -267,56 +345,139 @@ class PrivacyGuardApp(ctk.CTk):
         else:
             self.append_log("로컬 보안 경로 격리 및 .gitignore 검증 완료.")
 
-        mode_hint = "Gemini Vision API 활성화" if self.detector.gemini_api_key else "시나리오 폴백 탐지 모드 (API 키 미설정)"
+        mode_hint = (
+            "Gemini Vision API 활성화"
+            if self.detector.gemini_api_key
+            else "시나리오·PDF 정밀 폴백 탐지 모드 (API 키 미설정)"
+        )
         self.append_log(f"탐지 엔진 상태: {mode_hint}")
 
-    def _select_sample_file(self, path: Path) -> None:
-        self.current_image_path = path
-        self.current_detection = None
+    def _select_file(self, path: Path) -> None:
+        self.current_file_path = path
+        self.is_pdf_mode = is_pdf_file(path)
+        self.pdf_pages.clear()
+        self.current_page_idx = 0
+        self.page_detections.clear()
+        self.page_modes.clear()
+        self.page_after_images.clear()
         self.current_sanitize = None
+        self.last_saved_pdf_path = None
         self.current_after_img = None
-        self.selected_file_lbl.configure(text=f"선택된 파일: {to_safe_display_path(path)}")
-        self.append_log(f"샘플 선택됨: {to_safe_display_path(path)}")
-        self._run_detection()
 
-    def _browse_external_image(self) -> None:
+        self.selected_file_lbl.configure(text=f"선택된 파일: {to_safe_display_path(path)}")
+        self.output_status_lbl.configure(text="저장 경로: 보정 실행 전")
+
+        if self.is_pdf_mode:
+            try:
+                self.pdf_pages = self.doc_processor.render_pdf_pages(path)
+                self.doc_type_lbl.configure(text=f"미리보기 모드: PDF 문서 ({len(self.pdf_pages)}페이지)")
+                self.append_log(
+                    f"PDF 문서 로드 완료: {to_safe_display_path(path)} ({len(self.pdf_pages)}페이지)"
+                )
+            except Exception as exc:
+                self.append_log(f"PDF 로드 실패: {exc}", level="ERROR")
+                return
+        else:
+            self.doc_type_lbl.configure(text="미리보기 모드: 이미지")
+            self.append_log(f"이미지 선택됨: {to_safe_display_path(path)}")
+
+        self._update_pdf_nav_controls()
+        self._run_detection_for_current_page()
+
+    def _browse_external_file(self) -> None:
         selected = filedialog.askopenfilename(
-            title="분석할 이미지 선택",
-            filetypes=[("Image Files", "*.jpg *.jpeg *.png *.webp *.bmp")],
+            title="분석할 이미지 또는 PDF 문서 선택",
+            filetypes=[
+                ("이미지 및 PDF 문서", "*.jpg *.jpeg *.png *.webp *.bmp *.pdf"),
+                ("이미지 파일", "*.jpg *.jpeg *.png *.webp *.bmp"),
+                ("PDF 문서", "*.pdf"),
+            ],
         )
         if not selected:
             return
-        self._select_sample_file(Path(selected))
+        self._select_file(Path(selected))
 
-    def _run_detection(self) -> None:
-        if self.current_image_path is None:
-            self.append_log("먼저 좌측에서 샘플 또는 이미지 파일을 선택하세요.", level="WARN")
+    def _update_pdf_nav_controls(self) -> None:
+        if not self.is_pdf_mode or not self.pdf_pages:
+            self.prev_page_btn.configure(state="disabled")
+            self.next_page_btn.configure(state="disabled")
+            self.page_status_lbl.configure(text="페이지 - / -")
             return
 
-        result = self.detector.analyze_image(self.current_image_path)
-        self.current_detection = result
-        self.current_sanitize = None
-        self.current_after_img = None
+        total = len(self.pdf_pages)
+        cur = self.current_page_idx + 1
+        self.page_status_lbl.configure(text=f"페이지 {cur} / {total}")
+        self.prev_page_btn.configure(state="normal" if self.current_page_idx > 0 else "disabled")
+        self.next_page_btn.configure(state="normal" if self.current_page_idx < total - 1 else "disabled")
 
-        # 원본 미리보기 이미지 로드 (0-byte 플레이스홀더면 합성 이미지 생성)
-        before_img, _ = self.sanitizer.load_clean_image(self.current_image_path, result.regions)
-        self.current_before_img = before_img
+    def _save_current_page_modes(self) -> None:
+        if self.region_mode_vars:
+            self.page_modes[self.current_page_idx] = {
+                rid: var.get() for rid, var in self.region_mode_vars.items()
+            }
 
-        self._populate_region_controls(result)
+    def _prev_pdf_page(self) -> None:
+        if self.is_pdf_mode and self.current_page_idx > 0:
+            self._save_current_page_modes()
+            self.current_page_idx -= 1
+            self._update_pdf_nav_controls()
+            self._run_detection_for_current_page()
+
+    def _next_pdf_page(self) -> None:
+        if self.is_pdf_mode and self.current_page_idx < len(self.pdf_pages) - 1:
+            self._save_current_page_modes()
+            self.current_page_idx += 1
+            self._update_pdf_nav_controls()
+            self._run_detection_for_current_page()
+
+    def _get_current_detection(self) -> DetectionResult | None:
+        return self.page_detections.get(self.current_page_idx)
+
+    def _run_detection_for_current_page(self) -> None:
+        if self.current_file_path is None:
+            self.append_log("먼저 좌측에서 샘플 또는 이미지/PDF 파일을 선택하세요.", level="WARN")
+            return
+
+        if self.is_pdf_mode:
+            if not self.pdf_pages:
+                return
+            page_img = self.pdf_pages[self.current_page_idx]
+            if self.current_page_idx not in self.page_detections:
+                det = self.detector.analyze_pil_image(
+                    page_img, self.current_file_path, page_index=self.current_page_idx
+                )
+                self.page_detections[self.current_page_idx] = det
+                self.append_log(
+                    f"PDF {self.current_page_idx + 1}페이지 탐지 완료: "
+                    f"직접 {det.direct_pii_count}건, 맥락 {det.contextual_cue_count}건"
+                )
+            else:
+                det = self.page_detections[self.current_page_idx]
+            self.current_before_img = page_img
+            self.current_after_img = self.page_after_images.get(self.current_page_idx)
+        else:
+            det = self.detector.analyze_image(self.current_file_path)
+            self.page_detections[0] = det
+            before_img, _ = self.sanitizer.load_clean_image(self.current_file_path, det.regions)
+            self.current_before_img = before_img
+            self.current_after_img = self.page_after_images.get(0)
+            self.append_log(
+                f"탐지 완료 [{det.detection_mode}]: 총 {len(det.regions)}건 "
+                f"(직접 개인정보 {det.direct_pii_count}건, 맥락 단서 {det.contextual_cue_count}건)"
+            )
+            for note in det.notes:
+                self.append_log(note)
+
+        self._populate_region_controls(det)
         self._refresh_compare_views()
         self._refresh_sns_preview()
-
-        self.append_log(
-            f"탐지 완료 [{result.detection_mode}]: 총 {len(result.regions)}건 "
-            f"(직접 개인정보 {result.direct_pii_count}건, 맥락 단서 {result.contextual_cue_count}건)"
-        )
-        for note in result.notes:
-            self.append_log(note)
 
     def _populate_region_controls(self, result: DetectionResult) -> None:
         for widget in self.regions_scroll.winfo_children():
             widget.destroy()
         self.region_mode_vars.clear()
+
+        saved_modes = self.page_modes.get(self.current_page_idx, {})
 
         for idx, region in enumerate(result.regions):
             item_card = ctk.CTkFrame(
@@ -325,52 +486,104 @@ class PrivacyGuardApp(ctk.CTk):
             item_card.grid(row=idx, column=0, sticky="ew", padx=2, pady=4)
             item_card.grid_columnconfigure(0, weight=1)
 
-            cat_color = ("#DC2626", "#F87171") if region.category == RiskCategory.DIRECT_PII else ("#D97706", "#FBBF24")
-            header_lbl = ctk.CTkLabel(
+            cat_color = (
+                ("#DC2626", "#F87171")
+                if region.category == RiskCategory.DIRECT_PII
+                else ("#D97706", "#FBBF24")
+            )
+            ctk.CTkLabel(
                 item_card,
                 text=f"[{region.category.value}] {region.label}",
                 font=ctk.CTkFont(size=12, weight="bold"),
                 text_color=cat_color,
                 anchor="w",
-            )
-            header_lbl.grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 2))
+            ).grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 2))
 
-            reason_lbl = ctk.CTkLabel(
+            ctk.CTkLabel(
                 item_card,
                 text=region.reason,
                 font=ctk.CTkFont(size=11),
-                wraplength=310,
+                wraplength=320,
                 justify="left",
                 anchor="w",
-            )
-            reason_lbl.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 6))
+            ).grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 6))
 
-            mode_var = ctk.StringVar(value=region.recommended_action)
+            initial_mode = saved_modes.get(region.region_id, region.recommended_action)
+            mode_var = ctk.StringVar(value=initial_mode)
             self.region_mode_vars[region.region_id] = mode_var
 
-            seg_btn = ctk.CTkSegmentedButton(
+            ctk.CTkSegmentedButton(
                 item_card,
-                values=[SanitizeMode.KEEP.value, SanitizeMode.MOSAIC.value, SanitizeMode.AI_REPLACE.value],
+                values=[
+                    SanitizeMode.KEEP.value,
+                    SanitizeMode.MOSAIC.value,
+                    SanitizeMode.AI_REPLACE.value,
+                ],
                 variable=mode_var,
                 font=ctk.CTkFont(size=11),
-            )
-            seg_btn.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 8))
+            ).grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 8))
+
+    def _apply_batch_preset(self, preset_key: str) -> None:
+        """일괄 프리셋 버튼 동작: 전체 모자이크 / 직접 개인정보만 / 맥락적 위치 단서만 AI 자연 대체."""
+        det = self._get_current_detection()
+        if det is None or not self.region_mode_vars:
+            self.append_log("프리셋을 적용할 탐지 결과가 없습니다.", level="WARN")
+            return
+
+        for region in det.regions:
+            var = self.region_mode_vars.get(region.region_id)
+            if var is None:
+                continue
+            if preset_key == "all_mosaic":
+                var.set(SanitizeMode.MOSAIC.value)
+            elif preset_key == "direct_only":
+                var.set(
+                    SanitizeMode.MOSAIC.value
+                    if region.category == RiskCategory.DIRECT_PII
+                    else SanitizeMode.KEEP.value
+                )
+            elif preset_key == "contextual_ai":
+                var.set(
+                    SanitizeMode.AI_REPLACE.value
+                    if region.category == RiskCategory.CONTEXTUAL_CUE
+                    else SanitizeMode.KEEP.value
+                )
+
+        self._save_current_page_modes()
+        preset_names = {
+            "all_mosaic": "전체 모자이크",
+            "direct_only": "직접 개인정보만 가리기",
+            "contextual_ai": "맥락적 위치 단서만 AI 자연 대체",
+        }
+        self.append_log(f"일괄 프리셋 적용됨: [{preset_names.get(preset_key, preset_key)}]")
 
     def _run_sanitization(self) -> None:
-        if self.current_image_path is None or self.current_detection is None:
+        if self.current_file_path is None:
+            self.append_log("먼저 이미지 또는 PDF 파일을 선택하세요.", level="WARN")
+            return
+
+        self._save_current_page_modes()
+
+        if self.is_pdf_mode:
+            self._sanitize_all_pdf_pages()
+            return
+
+        det = self._get_current_detection()
+        if det is None:
             self.append_log("먼저 위험 요소 자동 탐지를 실행하세요.", level="WARN")
             return
 
-        selected_modes = {rid: var.get() for rid, var in self.region_mode_vars.items()}
+        selected_modes = self.page_modes.get(0, {})
         san_result = self.sanitizer.sanitize(
-            image_path=self.current_image_path,
-            regions=self.current_detection.regions,
+            image_path=self.current_file_path,
+            regions=det.regions,
             mode_by_region=selected_modes,
         )
         self.current_sanitize = san_result
 
         with Image.open(san_result.output_path) as out_img:
             self.current_after_img = out_img.convert("RGB").copy()
+        self.page_after_images[0] = self.current_after_img
 
         safe_out = to_safe_display_path(san_result.output_path)
         self.output_status_lbl.configure(text=f"저장 완료: {safe_out}")
@@ -378,12 +591,59 @@ class PrivacyGuardApp(ctk.CTk):
         self._refresh_sns_preview()
 
         self.append_log(
-            f"보정 저장 완료 -> {safe_out} "
+            f"이미지 보정 저장 완료 -> {safe_out} "
             f"(모자이크 {san_result.mosaic_count}건, AI 대체 {san_result.ai_replaced_count}건, "
             f"원본 유지 {san_result.kept_count}건)"
         )
         for note in san_result.notes:
             self.append_log(note)
+
+    def _sanitize_all_pdf_pages(self) -> None:
+        """PDF의 모든 페이지를 보정한 뒤 단일 보안 PDF 파일로 병합 저장합니다."""
+        if not self.pdf_pages or self.current_file_path is None:
+            return
+
+        sanitized_pages: list[Image.Image] = []
+        total_mosaic = 0
+        total_ai = 0
+        total_kept = 0
+
+        for idx, page_img in enumerate(self.pdf_pages):
+            if idx not in self.page_detections:
+                self.page_detections[idx] = self.detector.analyze_pil_image(
+                    page_img, self.current_file_path, page_index=idx
+                )
+            det = self.page_detections[idx]
+            modes = self.page_modes.get(
+                idx, {r.region_id: r.recommended_action for r in det.regions}
+            )
+            self.page_modes[idx] = modes
+
+            out_img, _, m_cnt, ai_cnt, k_cnt, _ = self.sanitizer.sanitize_pil_image(
+                page_img, det.regions, modes
+            )
+            sanitized_pages.append(out_img)
+            self.page_after_images[idx] = out_img
+            total_mosaic += m_cnt
+            total_ai += ai_cnt
+            total_kept += k_cnt
+
+        out_pdf_path = self.doc_processor.build_output_pdf_path(
+            self.current_file_path, has_ai_replaced=(total_ai > 0)
+        )
+        self.doc_processor.save_images_as_pdf(sanitized_pages, out_pdf_path)
+        self.last_saved_pdf_path = out_pdf_path
+        self.current_after_img = self.page_after_images.get(self.current_page_idx)
+
+        safe_out = to_safe_display_path(out_pdf_path)
+        self.output_status_lbl.configure(text=f"PDF 저장 완료: {safe_out}")
+        self._refresh_compare_views()
+        self._refresh_sns_preview()
+
+        self.append_log(
+            f"보안 PDF 병합 저장 완료 ({len(sanitized_pages)}페이지) -> {safe_out} "
+            f"(모자이크 {total_mosaic}건, AI 대체 {total_ai}건, 원본 유지 {total_kept}건)"
+        )
 
     def _draw_bbox_overlay(self, img: Image.Image, detection: DetectionResult) -> Image.Image:
         annotated = img.copy()
@@ -396,12 +656,15 @@ class PrivacyGuardApp(ctk.CTk):
 
     def _refresh_compare_views(self) -> None:
         self._compare_img_refs.clear()
+        det = self._get_current_detection()
 
         if self.current_before_img is not None:
             display_before = self.current_before_img
-            if self.show_bbox_var.get() and self.current_detection is not None:
-                display_before = self._draw_bbox_overlay(display_before, self.current_detection)
-            ctk_before = ctk.CTkImage(light_image=display_before, dark_image=display_before, size=(340, 260))
+            if self.show_bbox_var.get() and det is not None:
+                display_before = self._draw_bbox_overlay(display_before, det)
+            ctk_before = ctk.CTkImage(
+                light_image=display_before, dark_image=display_before, size=(340, 260)
+            )
             self._compare_img_refs.append(ctk_before)
             self.orig_preview_lbl.configure(image=ctk_before, text="")
         else:
@@ -409,7 +672,9 @@ class PrivacyGuardApp(ctk.CTk):
 
         if self.current_after_img is not None:
             ctk_after = ctk.CTkImage(
-                light_image=self.current_after_img, dark_image=self.current_after_img, size=(340, 260)
+                light_image=self.current_after_img,
+                dark_image=self.current_after_img,
+                size=(340, 260),
             )
             self._compare_img_refs.append(ctk_after)
             self.sanitized_preview_lbl.configure(image=ctk_after, text="")
@@ -417,7 +682,13 @@ class PrivacyGuardApp(ctk.CTk):
             self.sanitized_preview_lbl.configure(image=None, text="보정 완료 이미지가 여기에 표시됩니다.")
 
     def _refresh_sns_preview(self) -> None:
-        post = build_sns_post_data(self.current_detection, self.current_sanitize)
+        det = self._get_current_detection()
+        applied_override = (
+            self.page_modes.get(self.current_page_idx)
+            if self.current_after_img is not None
+            else None
+        )
+        post = build_sns_post_data(det, self.current_sanitize, applied_modes_override=applied_override)
         self.sns_preview_frame.update_preview(
             before_image=self.current_before_img,
             after_image=self.current_after_img,

@@ -1,7 +1,8 @@
-# Desktop GUI & Image Processing
+# Desktop GUI, Image & PDF Processing
 customtkinter>=5.2.2
 Pillow>=10.2.0
 numpy>=1.26.0
+pymupdf>=1.24.0
 
 # Generative AI & VLM / Inpainting APIs
 google-genai>=0.3.0

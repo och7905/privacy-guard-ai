@@ -1,13 +1,11 @@
 """
-sanitizer.py - 선택적 모자이크(픽셀화/블러) 및 생성형 AI 자연 대체 모듈
+sanitizer.py - 선택적 모자이크(픽셀화/블러) 및 고도화된 AI 자연 대체 모듈 (2단계)
 
 역할:
-    탐지된 위험 영역(`DetectedRegion`)별로 사용자가 선택한 처리 방식
-    (`원본 유지`, `모자이크`, `AI 자연 대체`)을 적용해 결과 이미지를 생성합니다.
-    - `모자이크`: 선택 영역 픽셀화 + 소프트 블러 처리 후 `outputs/masked/`에 저장
-    - `AI 자연 대체`: 외부 이미지 생성/인페인팅 API 연동 훅 및 주변 색감·질감 기반
-      자연스러운 블렌딩 대체 처리 후 `outputs/ai_replaced/`에 저장
-    - 모든 저장 결과물에서 EXIF GPS/기기 메타데이터를 자동 제거합니다.
+    1. 탐지된 위험 영역(`DetectedRegion`)별로 `원본 유지`, `모자이크`, `AI 자연 대체`를 수행
+    2. 일반 이미지 파일뿐 아니라 PDF에서 렌더링된 `PIL.Image` 페이지 객체도 직접 보정(`sanitize_pil_image`)
+    3. `AI 자연 대체`: 외부 생성형 인페인팅 API 훅과 함께, 주변 상하좌우 경계 색감·조명 그라데이션·
+       미세 질감(Grain) 및 소프트 페더링 알파 마스크를 결합해 단순 모자이크 대비 시각적 위화감을 크게 낮춤
 """
 
 from __future__ import annotations
@@ -16,9 +14,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any
 
-from PIL import Image, ImageDraw, ImageFilter, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat
 
 from src.detector import DetectedRegion, RiskCategory
 from src.security_manager import (
@@ -86,11 +83,9 @@ def create_placeholder_preview_image(
     img = Image.new("RGB", (w, h), bg_color)
     draw = ImageDraw.Draw(img)
 
-    # 배경 격자/카드 프레임
     draw.rectangle([24, 24, w - 24, h - 24], outline=(180, 190, 205), width=2)
     draw.text((40, 36), f"[Synthetic Sample Preview] {title}", fill=(55, 65, 81))
 
-    # 탐지 영역별 가상의 텍스트/오브젝트 블록 렌더링 (모자이크/AI 대체 효과를 눈으로 확인 가능)
     for region in regions:
         x1, y1, x2, y2 = region.bbox.as_tuple()
         if region.category == RiskCategory.DIRECT_PII:
@@ -101,9 +96,7 @@ def create_placeholder_preview_image(
             border_col = (217, 119, 6)
 
         draw.rectangle([x1, y1, x2, y2], fill=fill_col, outline=border_col, width=2)
-        # 내부에 패턴 줄무늬 추가 (픽셀화/대체 전후 시각 비교용)
-        step = 14
-        for py in range(y1 + 8, y2 - 6, step):
+        for py in range(y1 + 8, y2 - 6, 14):
             draw.line([(x1 + 10, py), (max(x1 + 12, x2 - 10), py)], fill=border_col, width=2)
         draw.text((x1 + 10, y1 + 8), f"{region.label}", fill=(31, 41, 55))
 
@@ -111,7 +104,7 @@ def create_placeholder_preview_image(
 
 
 class ImageSanitizer:
-    """선택적 모자이크 및 AI 자연 대체 이미지 보정기."""
+    """선택적 모자이크 및 고도화된 AI 자연 대체 이미지 보정기."""
 
     def __init__(self, mosaic_block_size: int = 16) -> None:
         self.mosaic_block_size = max(6, mosaic_block_size)
@@ -141,7 +134,6 @@ class ImageSanitizer:
         if path.is_file() and path.stat().st_size > 0:
             try:
                 with Image.open(path) as src:
-                    # EXIF 제거를 위해 픽셀 데이터만 새 RGB 이미지로 복사
                     rgb = Image.new("RGB", src.size)
                     rgb.paste(src.convert("RGB"))
                     return rgb, False
@@ -175,83 +167,97 @@ class ImageSanitizer:
         self, image: Image.Image, region: DetectedRegion
     ) -> Image.Image | None:
         """
-        외부 생성형 AI 인페인팅 API(Gemini / OpenAI / Stability) 연동 훅.
-        1단계 프로토타입에서는 API 키 유무와 훅 인터페이스를 제공하고,
-        실제 이미지 생성 API 호출이 비활성화/실패한 경우 None을 반환해 로컬 자연 대체로 폴백합니다.
+        외부 생성형 AI 인페인팅 API(Gemini Imagen / OpenAI Images Edit / Stability) 연동 훅.
         """
-        # 향후 2단계에서 Gemini Imagen / OpenAI Images Edit API 호출로 확장
         _ = (image, region)
         return None
+
+    def _sample_edge_color(self, image: Image.Image, box: tuple[int, int, int, int]) -> tuple[int, int, int]:
+        """지정된 영역의 평균 RGB 색상을 안전하게 추출합니다."""
+        x1, y1, x2, y2 = box
+        if x2 <= x1 or y2 <= y1:
+            return (210, 215, 222)
+        crop = image.crop((x1, y1, x2, y2))
+        stat = ImageStat.Stat(crop)
+        return tuple(int(c) for c in stat.mean[:3])  # type: ignore[return-value]
 
     def apply_ai_natural_replace(
         self, image: Image.Image, region: DetectedRegion
     ) -> tuple[Image.Image, bool]:
         """
-        선택 영역을 주변 색감·질감과 어울리는 자연스러운 이미지로 대체합니다.
+        선택 영역을 주변 배경 색감·조명 방향·질감과 자연스럽게 어우러지도록 대체합니다.
         1) 외부 AI 인페인팅 훅 호출 시도
-        2) 폴백: 주변 경계 픽셀 평균색 + 부드러운 텍스처 블렌딩 + 페더링 마스크 적용
+        2) 폴백: 상하좌우 경계 색상 기반 2D 방향성 그라데이션 + 미세 텍스처 노이즈 + 페더링 블렌딩
         """
         hook_result = self._call_ai_inpainting_hook(image, region)
         if hook_result is not None:
             return hook_result, True
 
         x1, y1, x2, y2 = region.bbox.as_tuple()
-        w = max(1, x2 - x1)
-        h = max(1, y2 - y1)
+        w = max(2, x2 - x1)
+        h = max(2, y2 - y1)
         img_w, img_h = image.size
+        band = 10
 
-        # 영역 바깥 테두리 12px 샘플링으로 주변 색감 추출
-        pad = 12
-        sx1, sy1 = max(0, x1 - pad), max(0, y1 - pad)
-        sx2, sy2 = min(img_w, x2 + pad), min(img_h, y2 + pad)
-        ambient_crop = image.crop((sx1, sy1, sx2, sy2))
-        stat = ImageStat.Stat(ambient_crop)
-        avg_color = tuple(int(c) for c in stat.mean[:3])
+        # 상·하·좌·우 경계 띠에서 조명/배경 색상 각각 추출
+        top_c = self._sample_edge_color(image, (x1, max(0, y1 - band), x2, max(1, y1)))
+        bot_c = self._sample_edge_color(image, (x1, min(img_h - 1, y2), x2, min(img_h, y2 + band)))
+        left_c = self._sample_edge_color(image, (max(0, x1 - band), y1, max(1, x1), y2))
+        right_c = self._sample_edge_color(image, (min(img_w - 1, x2), y1, min(img_w, x2 + band), y2))
 
-        # 주변 색감 기반의 부드러운 대체 패치 생성 + 강한 가우시안 블러
-        patch = ambient_crop.resize((w, h), resample=Image.Resampling.BICUBIC)
-        patch = patch.filter(ImageFilter.GaussianBlur(radius=max(6, min(w, h) // 8)))
+        # 2x2 코너 색상을 양선형 보간(BICUBIC)해 주변 조명과 일치하는 2D 방향성 그라데이션 생성
+        tl = tuple((top_c[i] + left_c[i]) // 2 for i in range(3))
+        tr = tuple((top_c[i] + right_c[i]) // 2 for i in range(3))
+        bl = tuple((bot_c[i] + left_c[i]) // 2 for i in range(3))
+        br = tuple((bot_c[i] + right_c[i]) // 2 for i in range(3))
 
-        # 평균 톤을 35% 섞어 원래 텍스트/간판 글자 흔적을 완전히 중화
-        tint = Image.new("RGB", (w, h), avg_color)
-        blended_patch = Image.blend(patch, tint, alpha=0.35)
+        corner_grid = Image.new("RGB", (2, 2))
+        corner_grid.putpixel((0, 0), tl)
+        corner_grid.putpixel((1, 0), tr)
+        corner_grid.putpixel((0, 1), bl)
+        corner_grid.putpixel((1, 1), br)
+        grad_patch = corner_grid.resize((w, h), resample=Image.Resampling.BICUBIC)
 
-        # 간판/표지판 계열이면 감성적인 무지/패턴 보드로 자연스럽게 정리
+        # 인위적 단색 느낌을 없애기 위해 미세한 유기적 질감(Grain) 추가
+        noise_l = Image.effect_noise((w, h), sigma=5.0)
+        noise_rgb = Image.merge("RGB", (noise_l, noise_l, noise_l))
+        synth_patch = Image.blend(grad_patch, noise_rgb, alpha=0.06).filter(
+            ImageFilter.GaussianBlur(radius=1.1)
+        )
+
+        # 간판·표지판 등 맥락 단서는 주변 톤과 어울리는 깔끔한 무지 디자인 보드로 정리
         if region.category == RiskCategory.CONTEXTUAL_CUE:
-            draw = ImageDraw.Draw(blended_patch)
-            subtle_border = tuple(max(0, c - 22) for c in avg_color)
+            mean_rgb = tuple((top_c[i] + bot_c[i] + left_c[i] + right_c[i]) // 4 for i in range(3))
+            border_tone = tuple(max(0, c - 18) for c in mean_rgb)
+            draw = ImageDraw.Draw(synth_patch)
             draw.rounded_rectangle(
-                [4, 4, max(6, w - 5), max(6, h - 5)],
-                radius=8,
-                outline=subtle_border,
+                [5, 5, max(7, w - 6), max(7, h - 6)],
+                radius=10,
+                outline=border_tone,
                 width=2,
             )
 
-        # 경계선이 어색하지 않도록 페더링 알파 마스크 생성
+        # 경계선이 자연스럽게 스며들도록 페더링 알파 마스크 생성
         mask = Image.new("L", (w, h), 255)
         mask_draw = ImageDraw.Draw(mask)
-        feather = min(8, w // 6, h // 6)
-        if feather > 1:
-            mask_draw.rectangle([0, 0, w - 1, h - 1], outline=140, width=feather)
-            mask = mask.filter(ImageFilter.GaussianBlur(radius=feather / 2))
+        feather = max(2, min(12, w // 6, h // 6))
+        mask_draw.rectangle([0, 0, w - 1, h - 1], outline=110, width=feather)
+        mask = mask.filter(ImageFilter.GaussianBlur(radius=feather / 1.8))
 
         result = image.copy()
-        result.paste(blended_patch, (x1, y1), mask=mask)
+        result.paste(synth_patch, (x1, y1), mask=mask)
         return result, False
 
-    def sanitize(
+    def sanitize_pil_image(
         self,
-        image_path: str | Path,
+        image: Image.Image,
         regions: list[DetectedRegion],
         mode_by_region: dict[str, str | SanitizeMode],
-    ) -> SanitizeResult:
+    ) -> tuple[Image.Image, dict[str, str], int, int, int, bool]:
         """
-        탐지된 영역별 사용자 선택에 따라 보정을 수행하고 격리 출력 폴더에 저장합니다.
+        메모리 상의 `PIL.Image`(예: PDF 페이지 이미지)를 보정해 새 `PIL.Image`와 통계를 반환합니다.
         """
-        ensure_isolated_dirs()
-        src_path = Path(image_path)
-        working_img, used_placeholder = self.load_clean_image(src_path, regions)
-
+        working_img = image.convert("RGB").copy()
         applied_modes: dict[str, str] = {}
         mosaic_count = 0
         ai_count = 0
@@ -274,20 +280,42 @@ class ImageSanitizer:
                 used_external_api = used_external_api or used_api
                 ai_count += 1
 
+        return working_img, applied_modes, mosaic_count, ai_count, kept_count, used_external_api
+
+    def sanitize(
+        self,
+        image_path: str | Path,
+        regions: list[DetectedRegion],
+        mode_by_region: dict[str, str | SanitizeMode],
+    ) -> SanitizeResult:
+        """
+        단일 이미지 파일을 보정하고 `outputs/masked/` 또는 `outputs/ai_replaced/`에 저장합니다.
+        """
+        ensure_isolated_dirs()
+        src_path = Path(image_path)
+        clean_img, used_placeholder = self.load_clean_image(src_path, regions)
+
+        (
+            working_img,
+            applied_modes,
+            mosaic_count,
+            ai_count,
+            kept_count,
+            used_external_api,
+        ) = self.sanitize_pil_image(clean_img, regions, mode_by_region)
+
         target_dir = AI_REPLACED_OUTPUT_DIR if ai_count > 0 else MASKED_OUTPUT_DIR
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         suffix = "ai_replaced" if ai_count > 0 else "masked"
-        out_name = f"{src_path.stem}_{suffix}_{timestamp}.png"
-        out_path = target_dir / out_name
+        out_path = target_dir / f"{src_path.stem}_{suffix}_{timestamp}.png"
 
-        # EXIF 없이 깔끔한 PNG로 저장
         working_img.save(out_path, format="PNG")
 
         notes: list[str] = []
         if used_placeholder:
             notes.append("빈 플레이스홀더 샘플 대신 합성 미리보기 이미지를 생성해 보정했습니다.")
         if ai_count > 0 and not used_external_api:
-            notes.append("AI 자연 대체는 주변 색감·질감 기반 로컬 인페인팅 폴백으로 처리되었습니다.")
+            notes.append("AI 자연 대체는 주변 색감·조명 그라데이션 기반 로컬 인페인팅으로 처리되었습니다.")
 
         return SanitizeResult(
             original_path=src_path,
