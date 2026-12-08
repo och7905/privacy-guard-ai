@@ -1,13 +1,12 @@
 # Desktop GUI, Image & PDF Processing
 customtkinter>=5.2.2
 Pillow>=10.2.0
-numpy>=1.26.0
 pymupdf>=1.24.0
 
-# Generative AI & VLM / Inpainting APIs
-google-genai>=0.3.0
-openai>=1.12.0
-requests>=2.31.0
+# On-Device Pretrained Vision & OCR Models (100% Local, No External API Calls)
+opencv-python>=4.9.0
+numpy>=2.0.0
+winocr>=0.0.15; sys_platform == "win32"
 
 # Configuration & Utilities
 python-dotenv>=1.0.1

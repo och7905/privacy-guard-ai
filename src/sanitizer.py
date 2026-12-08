@@ -15,7 +15,7 @@ from datetime import datetime
 from enum import Enum
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageStat
 
 from src.detector import DetectedRegion, RiskCategory
 from src.security_manager import (
@@ -133,7 +133,8 @@ class ImageSanitizer:
         path = Path(image_path)
         if path.is_file() and path.stat().st_size > 0:
             try:
-                with Image.open(path) as src:
+                with Image.open(path) as raw_src:
+                    src = ImageOps.exif_transpose(raw_src)
                     rgb = Image.new("RGB", src.size)
                     rgb.paste(src.convert("RGB"))
                     return rgb, False
@@ -143,21 +144,33 @@ class ImageSanitizer:
         placeholder = create_placeholder_preview_image(path, regions or [])
         return placeholder, True
 
+    @staticmethod
+    def _clamp_region_box(image: Image.Image, region: DetectedRegion) -> tuple[int, int, int, int]:
+        img_w, img_h = image.size
+        x1, y1, x2, y2 = region.bbox.as_tuple()
+        cx1 = max(0, min(max(0, img_w - 2), x1))
+        cy1 = max(0, min(max(0, img_h - 2), y1))
+        cx2 = max(cx1 + 2, min(img_w, x2))
+        cy2 = max(cy1 + 2, min(img_h, y2))
+        return (cx1, cy1, cx2, cy2)
+
     def apply_mosaic(
         self, image: Image.Image, region: DetectedRegion, block_size: int | None = None
     ) -> Image.Image:
-        """선택 영역에 픽셀화 모자이크 + 가벼운 블러 처리를 적용합니다."""
-        x1, y1, x2, y2 = region.bbox.as_tuple()
-        w = max(1, x2 - x1)
-        h = max(1, y2 - y1)
-        b_size = block_size or self.mosaic_block_size
+        """선택 영역 내부 픽셀을 해상도 비례 블록 모자이크 + 블러 처리해 완전히 판독 불가하게 만듭니다."""
+        x1, y1, x2, y2 = self._clamp_region_box(image, region)
+        w = max(2, x2 - x1)
+        h = max(2, y2 - y1)
+        base_block = block_size or self.mosaic_block_size
+        # 고해상도 이미지에서도 글자/얼굴이 읽히지 않도록 짧은 변 기준 최대 12블록 이하로 강제
+        effective_block = max(base_block, min(w, h) // 10)
 
         crop = image.crop((x1, y1, x2, y2))
-        small_w = max(2, w // b_size)
-        small_h = max(2, h // b_size)
+        small_w = max(2, min(12, w // effective_block))
+        small_h = max(2, min(12, h // effective_block))
         pixelated = crop.resize((small_w, small_h), resample=Image.Resampling.BILINEAR)
         pixelated = pixelated.resize((w, h), resample=Image.Resampling.NEAREST)
-        pixelated = pixelated.filter(ImageFilter.GaussianBlur(radius=1.0))
+        pixelated = pixelated.filter(ImageFilter.GaussianBlur(radius=2.0))
 
         result = image.copy()
         result.paste(pixelated, (x1, y1))
@@ -193,7 +206,7 @@ class ImageSanitizer:
         if hook_result is not None:
             return hook_result, True
 
-        x1, y1, x2, y2 = region.bbox.as_tuple()
+        x1, y1, x2, y2 = self._clamp_region_box(image, region)
         w = max(2, x2 - x1)
         h = max(2, y2 - y1)
         img_w, img_h = image.size
@@ -237,12 +250,12 @@ class ImageSanitizer:
                 width=2,
             )
 
-        # 경계선이 자연스럽게 스며들도록 페더링 알파 마스크 생성
+        # 영역 내부 픽셀이 비치지 않도록 100% 불투명(255)으로 덮고 최외곽 2px만 미세 블렌딩
         mask = Image.new("L", (w, h), 255)
-        mask_draw = ImageDraw.Draw(mask)
-        feather = max(2, min(12, w // 6, h // 6))
-        mask_draw.rectangle([0, 0, w - 1, h - 1], outline=110, width=feather)
-        mask = mask.filter(ImageFilter.GaussianBlur(radius=feather / 1.8))
+        if w > 8 and h > 8:
+            mask_draw = ImageDraw.Draw(mask)
+            mask_draw.rectangle([0, 0, w - 1, h - 1], outline=210, width=2)
+            mask = mask.filter(ImageFilter.GaussianBlur(radius=0.8))
 
         result = image.copy()
         result.paste(synth_patch, (x1, y1), mask=mask)

@@ -19,21 +19,29 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+import tkinter as tk
 from tkinter import filedialog
 
 import customtkinter as ctk
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 
 _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from src.detector import DetectionResult, PrivacyDetector, RiskCategory
+from src.detector import (
+    BoundingBox,
+    DetectedRegion,
+    DetectionResult,
+    PrivacyDetector,
+    RiskCategory,
+    RiskLevel,
+)
 from src.doc_processor import DocumentProcessor, is_pdf_file
 from src.sanitizer import ImageSanitizer, SanitizeMode, SanitizeResult
 from src.security_manager import (
-    TEST_SAMPLES_DIR,
     ensure_isolated_dirs,
+    resolve_scenario_sample,
     safe_log,
     to_safe_display_path,
     verify_gitignore_security,
@@ -82,7 +90,8 @@ class PrivacyGuardApp(ctk.CTk):
         self.current_after_img: Image.Image | None = None
 
         self.region_mode_vars: dict[str, ctk.StringVar] = {}
-        self._compare_img_refs: list[ctk.CTkImage] = []
+        self._before_ctk_img: ctk.CTkImage | None = None
+        self._after_ctk_img: ctk.CTkImage | None = None
         self.show_bbox_var = ctk.BooleanVar(value=True)
 
         self._build_ui()
@@ -99,7 +108,7 @@ class PrivacyGuardApp(ctk.CTk):
         left_frame.grid(row=0, column=0, sticky="nsew", padx=(12, 6), pady=(12, 6))
         left_frame.grid_propagate(False)
         left_frame.grid_columnconfigure(0, weight=1)
-        left_frame.grid_rowconfigure(5, weight=1)
+        left_frame.grid_rowconfigure(6, weight=1)
 
         ctk.CTkLabel(
             left_frame,
@@ -108,9 +117,43 @@ class PrivacyGuardApp(ctk.CTk):
             anchor="w",
         ).grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
 
+        # 0) 온디바이스 로컬 탐지 엔진 상태 카드 (외부 API 키 불필요)
+        engine_box = ctk.CTkFrame(left_frame, fg_color=("gray92", "gray18"), corner_radius=8)
+        engine_box.grid(row=1, column=0, sticky="ew", padx=12, pady=(2, 4))
+        engine_box.grid_columnconfigure(0, weight=1)
+
+        engine_hdr = ctk.CTkFrame(engine_box, fg_color="transparent")
+        engine_hdr.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 2))
+        engine_hdr.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            engine_hdr,
+            text="🖥️ 온디바이스 로컬 AI 탐지",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+
+        self.local_badge_lbl = ctk.CTkLabel(
+            engine_hdr,
+            text="🔒 외부 전송 없음 (100% 로컬)",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=("#16A34A", "#4ADE80"),
+            anchor="e",
+        )
+        self.local_badge_lbl.grid(row=0, column=1, sticky="e")
+
+        self.engine_detail_lbl = ctk.CTkLabel(
+            engine_box,
+            text=self.detector.get_engine_status_summary(),
+            font=ctk.CTkFont(size=10),
+            text_color="gray",
+            anchor="w",
+        )
+        self.engine_detail_lbl.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 6))
+
         # 1) 테스트 샘플 빠른 선택 (5종) + 이미지/PDF 열기
         sample_box = ctk.CTkFrame(left_frame, fg_color=("gray92", "gray18"), corner_radius=8)
-        sample_box.grid(row=1, column=0, sticky="ew", padx=12, pady=4)
+        sample_box.grid(row=2, column=0, sticky="ew", padx=12, pady=4)
         sample_box.grid_columnconfigure((0, 1), weight=1)
 
         ctk.CTkLabel(
@@ -128,7 +171,7 @@ class PrivacyGuardApp(ctk.CTk):
                 text=label,
                 height=26,
                 font=ctk.CTkFont(size=11),
-                command=lambda fn=filename: self._select_file(TEST_SAMPLES_DIR / fn),
+                command=lambda fn=filename: self._select_file(resolve_scenario_sample(fn)),
             )
             btn.grid(row=r, column=c, sticky="ew", padx=6, pady=2)
 
@@ -150,7 +193,7 @@ class PrivacyGuardApp(ctk.CTk):
             text_color="gray",
             anchor="w",
         )
-        self.selected_file_lbl.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 2))
+        self.selected_file_lbl.grid(row=3, column=0, sticky="ew", padx=14, pady=(2, 2))
 
         # 2) 자동 탐지 버튼
         self.detect_btn = ctk.CTkButton(
@@ -160,42 +203,52 @@ class PrivacyGuardApp(ctk.CTk):
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._run_detection_for_current_page,
         )
-        self.detect_btn.grid(row=3, column=0, sticky="ew", padx=12, pady=4)
+        self.detect_btn.grid(row=4, column=0, sticky="ew", padx=12, pady=4)
 
-        # 3) 일괄 프리셋 버튼 3종 (2단계 요구사항)
+        # 3) 일괄 프리셋 버튼 3종 + 수동 영역 추가 버튼
         preset_frame = ctk.CTkFrame(left_frame, fg_color="transparent")
-        preset_frame.grid(row=4, column=0, sticky="ew", padx=12, pady=(2, 2))
-        preset_frame.grid_columnconfigure((0, 1, 2), weight=1)
+        preset_frame.grid(row=5, column=0, sticky="ew", padx=12, pady=(2, 2))
+        preset_frame.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
         ctk.CTkButton(
             preset_frame,
             text="전체 모자이크",
             height=26,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(size=10),
             fg_color=("gray75", "gray30"),
             hover_color=("gray65", "gray38"),
             command=lambda: self._apply_batch_preset("all_mosaic"),
-        ).grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 2))
 
         ctk.CTkButton(
             preset_frame,
-            text="직접 개인정보만",
+            text="직접정보만",
             height=26,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(size=10),
             fg_color=("#DC2626", "#991B1B"),
             hover_color=("#B91C1C", "#7F1D1D"),
             command=lambda: self._apply_batch_preset("direct_only"),
-        ).grid(row=0, column=1, sticky="ew", padx=3)
+        ).grid(row=0, column=1, sticky="ew", padx=2)
 
         ctk.CTkButton(
             preset_frame,
-            text="위치단서만 AI대체",
+            text="위치만 AI",
             height=26,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(size=10),
             fg_color=("#D97706", "#92400E"),
             hover_color=("#B45309", "#78350F"),
             command=lambda: self._apply_batch_preset("contextual_ai"),
-        ).grid(row=0, column=2, sticky="ew", padx=(3, 0))
+        ).grid(row=0, column=2, sticky="ew", padx=2)
+
+        ctk.CTkButton(
+            preset_frame,
+            text="+ 수동 추가",
+            height=26,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            fg_color=("#2563EB", "#1D4ED8"),
+            hover_color=("#1D4ED8", "#1E40AF"),
+            command=self._open_manual_region_dialog,
+        ).grid(row=0, column=3, sticky="ew", padx=(2, 0))
 
         # 4) 탐지 영역별 선택 스크롤 프레임
         self.regions_scroll = ctk.CTkScrollableFrame(
@@ -203,7 +256,7 @@ class PrivacyGuardApp(ctk.CTk):
             label_text="2. 탐지된 위험 요소 (항목별 보호 방식 선택)",
             label_font=ctk.CTkFont(size=12, weight="bold"),
         )
-        self.regions_scroll.grid(row=5, column=0, sticky="nsew", padx=12, pady=4)
+        self.regions_scroll.grid(row=6, column=0, sticky="nsew", padx=12, pady=4)
         self.regions_scroll.grid_columnconfigure(0, weight=1)
 
         # 5) 보정 실행 버튼
@@ -216,7 +269,7 @@ class PrivacyGuardApp(ctk.CTk):
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._run_sanitization,
         )
-        self.sanitize_btn.grid(row=6, column=0, sticky="ew", padx=12, pady=(4, 10))
+        self.sanitize_btn.grid(row=7, column=0, sticky="ew", padx=12, pady=(4, 10))
 
         # === 우측 메인 비교 & SNS 피드 시연 영역 ===
         right_frame = ctk.CTkFrame(self, corner_radius=10)
@@ -345,12 +398,9 @@ class PrivacyGuardApp(ctk.CTk):
         else:
             self.append_log("로컬 보안 경로 격리 및 .gitignore 검증 완료.")
 
-        mode_hint = (
-            "Gemini Vision API 활성화"
-            if self.detector.gemini_api_key
-            else "시나리오·PDF 정밀 폴백 탐지 모드 (API 키 미설정)"
+        self.append_log(
+            f"온디바이스 로컬 탐지 엔진 준비 완료 (외부 API 전송 없음) -> {self.detector.get_engine_status_summary()}"
         )
-        self.append_log(f"탐지 엔진 상태: {mode_hint}")
 
     def _select_file(self, path: Path) -> None:
         self.current_file_path = path
@@ -493,11 +543,21 @@ class PrivacyGuardApp(ctk.CTk):
             )
             ctk.CTkLabel(
                 item_card,
-                text=f"[{region.category.value}] {region.label}",
+                text=f"#{idx + 1} [{region.category.value}] {region.label}",
                 font=ctk.CTkFont(size=12, weight="bold"),
                 text_color=cat_color,
                 anchor="w",
-            ).grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 2))
+            ).grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 1))
+
+            x1, y1, x2, y2 = region.bbox.as_tuple()
+            fb_tag = " | [폴백 안전모드]" if region.fallback_safe else ""
+            ctk.CTkLabel(
+                item_card,
+                text=f"📍 영역: ({x1}, {y1})~({x2}, {y2}) | {region.risk_level.value.upper()}{fb_tag}",
+                font=ctk.CTkFont(size=10),
+                text_color="gray",
+                anchor="w",
+            ).grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 2))
 
             ctk.CTkLabel(
                 item_card,
@@ -506,7 +566,7 @@ class PrivacyGuardApp(ctk.CTk):
                 wraplength=320,
                 justify="left",
                 anchor="w",
-            ).grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 6))
+            ).grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 6))
 
             initial_mode = saved_modes.get(region.region_id, region.recommended_action)
             mode_var = ctk.StringVar(value=initial_mode)
@@ -521,7 +581,7 @@ class PrivacyGuardApp(ctk.CTk):
                 ],
                 variable=mode_var,
                 font=ctk.CTkFont(size=11),
-            ).grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 8))
+            ).grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 8))
 
     def _apply_batch_preset(self, preset_key: str) -> None:
         """일괄 프리셋 버튼 동작: 전체 모자이크 / 직접 개인정보만 / 맥락적 위치 단서만 AI 자연 대체."""
@@ -557,6 +617,133 @@ class PrivacyGuardApp(ctk.CTk):
         }
         self.append_log(f"일괄 프리셋 적용됨: [{preset_names.get(preset_key, preset_key)}]")
 
+    def _open_manual_region_dialog(self) -> None:
+        """자동 탐지가 놓친 영역을 사용자가 마우스 드래그로 직접 지정·추가하는 팝업 창."""
+        det = self._get_current_detection()
+        if det is None or self.current_before_img is None:
+            self.append_log("먼저 이미지 또는 PDF를 불러와 탐지를 실행하세요.", level="WARN")
+            return
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("수동 보호 영역 추가 (마우스 드래그로 영역 지정)")
+        dlg.geometry("700x580")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        orig_w, orig_h = self.current_before_img.size
+        max_cw, max_ch = 640, 380
+        scale = min(max_cw / orig_w, max_ch / orig_h)
+        disp_w, disp_h = max(1, int(orig_w * scale)), max(1, int(orig_h * scale))
+
+        disp_img = self.current_before_img.resize((disp_w, disp_h), resample=Image.Resampling.BILINEAR)
+        tk_photo = ImageTk.PhotoImage(disp_img)
+
+        ctk.CTkLabel(
+            dlg,
+            text="아래 이미지에서 가릴 영역을 마우스로 드래그한 뒤 항목 정보를 입력해 추가하세요.",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).pack(pady=(10, 6))
+
+        canvas = tk.Canvas(dlg, width=disp_w, height=disp_h, cursor="crosshair", bg="#111827")
+        canvas.pack(pady=4)
+        canvas.create_image(0, 0, anchor="nw", image=tk_photo)
+        canvas._photo_ref = tk_photo  # type: ignore[attr-defined]
+
+        drag_state = {"x0": 0, "y0": 0, "x1": 0, "y1": 0, "rect_id": None}
+
+        def on_press(event: tk.Event) -> None:
+            drag_state["x0"] = max(0, min(disp_w, event.x))
+            drag_state["y0"] = max(0, min(disp_h, event.y))
+            drag_state["x1"] = drag_state["x0"]
+            drag_state["y1"] = drag_state["y0"]
+            if drag_state["rect_id"] is not None:
+                canvas.delete(drag_state["rect_id"])
+            drag_state["rect_id"] = canvas.create_rectangle(
+                drag_state["x0"], drag_state["y0"], drag_state["x1"], drag_state["y1"],
+                outline="#38BDF8", width=2,
+            )
+
+        def on_drag(event: tk.Event) -> None:
+            drag_state["x1"] = max(0, min(disp_w, event.x))
+            drag_state["y1"] = max(0, min(disp_h, event.y))
+            if drag_state["rect_id"] is not None:
+                canvas.coords(
+                    drag_state["rect_id"],
+                    drag_state["x0"], drag_state["y0"], drag_state["x1"], drag_state["y1"],
+                )
+
+        canvas.bind("<ButtonPress-1>", on_press)
+        canvas.bind("<B1-Motion>", on_drag)
+
+        form = ctk.CTkFrame(dlg, fg_color="transparent")
+        form.pack(fill="x", padx=20, pady=8)
+        form.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(form, text="항목명:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        label_entry = ctk.CTkEntry(form, placeholder_text="예: 카페 상호 간판 / 운전면허번호")
+        label_entry.grid(row=0, column=1, sticky="ew", pady=4)
+
+        cat_var = ctk.StringVar(value=RiskCategory.CONTEXTUAL_CUE.value)
+        ctk.CTkLabel(form, text="구분:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
+        ctk.CTkSegmentedButton(
+            form,
+            values=[RiskCategory.DIRECT_PII.value, RiskCategory.CONTEXTUAL_CUE.value],
+            variable=cat_var,
+        ).grid(row=1, column=1, sticky="ew", pady=4)
+
+        act_var = ctk.StringVar(value=SanitizeMode.AI_REPLACE.value)
+        ctk.CTkLabel(form, text="보호 방식:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
+        ctk.CTkSegmentedButton(
+            form,
+            values=[SanitizeMode.MOSAIC.value, SanitizeMode.AI_REPLACE.value],
+            variable=act_var,
+        ).grid(row=2, column=1, sticky="ew", pady=4)
+
+        def confirm_add() -> None:
+            dx1, dx2 = sorted((drag_state["x0"], drag_state["x1"]))
+            dy1, dy2 = sorted((drag_state["y0"], drag_state["y1"]))
+            if dx2 - dx1 < 6 or dy2 - dy1 < 6:
+                self.append_log("수동 영역이 너무 작습니다. 이미지 위를 드래그해 주세요.", level="WARN")
+                return
+
+            px1 = max(0, min(orig_w - 2, int(round(dx1 / scale))))
+            py1 = max(0, min(orig_h - 2, int(round(dy1 / scale))))
+            px2 = max(px1 + 2, min(orig_w, int(round(dx2 / scale))))
+            py2 = max(py1 + 2, min(orig_h, int(round(dy2 / scale))))
+
+            new_id = f"manual_{len(det.regions) + 1:02d}"
+            item_label = label_entry.get().strip() or f"수동 지정 영역 {len(det.regions) + 1}"
+            category = (
+                RiskCategory.DIRECT_PII
+                if cat_var.get() == RiskCategory.DIRECT_PII.value
+                else RiskCategory.CONTEXTUAL_CUE
+            )
+            new_region = DetectedRegion(
+                region_id=new_id,
+                label=item_label,
+                category=category,
+                risk_level=RiskLevel.HIGH,
+                bbox=BoundingBox(px1, py1, px2, py2),
+                reason="사용자가 직접 지정한 보호 영역입니다.",
+                confidence=1.0,
+                recommended_action=act_var.get(),
+            )
+            det.regions.append(new_region)
+            self._save_current_page_modes()
+            self.page_modes.setdefault(self.current_page_idx, {})[new_id] = act_var.get()
+            self._populate_region_controls(det)
+            self._refresh_compare_views()
+            self.append_log(f"수동 영역 추가됨: [{item_label}] ({px1},{py1})~({px2},{py2})")
+            dlg.destroy()
+
+        ctk.CTkButton(
+            dlg,
+            text="✅ 영역 추가 완료",
+            height=34,
+            fg_color=("#16A34A", "#15803D"),
+            command=confirm_add,
+        ).pack(pady=(4, 12))
+
     def _run_sanitization(self) -> None:
         if self.current_file_path is None:
             self.append_log("먼저 이미지 또는 PDF 파일을 선택하세요.", level="WARN")
@@ -574,16 +761,23 @@ class PrivacyGuardApp(ctk.CTk):
             return
 
         selected_modes = self.page_modes.get(0, {})
-        san_result = self.sanitizer.sanitize(
-            image_path=self.current_file_path,
-            regions=det.regions,
-            mode_by_region=selected_modes,
-        )
-        self.current_sanitize = san_result
+        try:
+            san_result = self.sanitizer.sanitize(
+                image_path=self.current_file_path,
+                regions=det.regions,
+                mode_by_region=selected_modes,
+            )
+            self.current_sanitize = san_result
 
-        with Image.open(san_result.output_path) as out_img:
-            self.current_after_img = out_img.convert("RGB").copy()
-        self.page_after_images[0] = self.current_after_img
+            if not san_result.output_path.is_file():
+                raise FileNotFoundError(f"저장된 결과 파일을 찾을 수 없습니다: {to_safe_display_path(san_result.output_path)}")
+
+            with Image.open(san_result.output_path) as out_img:
+                self.current_after_img = out_img.convert("RGB").copy()
+            self.page_after_images[0] = self.current_after_img
+        except Exception as exc:
+            self.append_log(f"이미지 보정/로드 중 오류가 발생했습니다: {exc}", level="ERROR")
+            return
 
         safe_out = to_safe_display_path(san_result.output_path)
         self.output_status_lbl.configure(text=f"저장 완료: {safe_out}")
@@ -648,38 +842,66 @@ class PrivacyGuardApp(ctk.CTk):
     def _draw_bbox_overlay(self, img: Image.Image, detection: DetectionResult) -> Image.Image:
         annotated = img.copy()
         draw = ImageDraw.Draw(annotated)
-        for region in detection.regions:
+        for idx, region in enumerate(detection.regions, start=1):
             x1, y1, x2, y2 = region.bbox.as_tuple()
             color = (220, 38, 38) if region.category == RiskCategory.DIRECT_PII else (217, 119, 6)
             draw.rectangle([x1, y1, x2, y2], outline=color, width=3)
+            tag = f"#{idx}"
+            tag_y = max(0, y1 - 16)
+            draw.rectangle([x1, tag_y, x1 + 26, tag_y + 16], fill=color)
+            draw.text((x1 + 4, tag_y + 2), tag, fill=(255, 255, 255))
         return annotated
 
+    @staticmethod
+    def _fit_preview_size(img: Image.Image, max_w: int = 340, max_h: int = 260) -> tuple[int, int]:
+        iw, ih = img.size
+        if iw <= 0 or ih <= 0:
+            return (max_w, max_h)
+        scale = min(max_w / iw, max_h / ih)
+        return (max(1, int(iw * scale)), max(1, int(ih * scale)))
+
     def _refresh_compare_views(self) -> None:
-        self._compare_img_refs.clear()
         det = self._get_current_detection()
 
         if self.current_before_img is not None:
-            display_before = self.current_before_img
-            if self.show_bbox_var.get() and det is not None:
-                display_before = self._draw_bbox_overlay(display_before, det)
-            ctk_before = ctk.CTkImage(
-                light_image=display_before, dark_image=display_before, size=(340, 260)
-            )
-            self._compare_img_refs.append(ctk_before)
-            self.orig_preview_lbl.configure(image=ctk_before, text="")
+            try:
+                display_before = self.current_before_img.copy()
+                if self.show_bbox_var.get() and det is not None:
+                    display_before = self._draw_bbox_overlay(display_before, det)
+                new_before = ctk.CTkImage(
+                    light_image=display_before,
+                    dark_image=display_before,
+                    size=self._fit_preview_size(display_before, 340, 260),
+                )
+                self.orig_preview_lbl.configure(image=new_before, text="")
+                self._before_ctk_img = new_before
+            except Exception as exc:
+                self.append_log(f"원본 미리보기 갱신 오류: {exc}", level="WARN")
         else:
-            self.orig_preview_lbl.configure(image=None, text="원본 이미지가 여기에 표시됩니다.")
+            try:
+                self.orig_preview_lbl.configure(image="", text="원본 이미지가 여기에 표시됩니다.")
+            except Exception:
+                pass
+            self._before_ctk_img = None
 
         if self.current_after_img is not None:
-            ctk_after = ctk.CTkImage(
-                light_image=self.current_after_img,
-                dark_image=self.current_after_img,
-                size=(340, 260),
-            )
-            self._compare_img_refs.append(ctk_after)
-            self.sanitized_preview_lbl.configure(image=ctk_after, text="")
+            try:
+                display_after = self.current_after_img.copy()
+                new_after = ctk.CTkImage(
+                    light_image=display_after,
+                    dark_image=display_after,
+                    size=self._fit_preview_size(display_after, 340, 260),
+                )
+                self.sanitized_preview_lbl.configure(image=new_after, text="")
+                self._after_ctk_img = new_after
+            except Exception as exc:
+                self.append_log(f"보정 미리보기 갱신 오류: {exc}", level="WARN")
         else:
-            self.sanitized_preview_lbl.configure(image=None, text="보정 완료 이미지가 여기에 표시됩니다.")
+            try:
+                self.sanitized_preview_lbl.configure(image="", text="보정 완료 이미지가 여기에 표시됩니다.")
+            except Exception:
+                pass
+            self._after_ctk_img = None
 
     def _refresh_sns_preview(self) -> None:
         det = self._get_current_detection()

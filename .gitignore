@@ -4,6 +4,13 @@ outputs/
 
 # Local security vault, auth sessions, cookies & secrets
 local_vault/
+models/
+*.onnx
+*.pt
+*.pth
+*.tflite
+.EasyOCR/
+.rapidocr/
 browser_profile/
 cookies/
 *.cookie

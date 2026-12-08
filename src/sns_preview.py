@@ -138,7 +138,8 @@ class SNSFeedPreviewFrame(ctk.CTkFrame):
 
     def __init__(self, master: Any, **kwargs: Any) -> None:
         super().__init__(master, fg_color="transparent", **kwargs)
-        self._photo_refs: list[ctk.CTkImage] = []
+        self._sns_before_ctk_img: ctk.CTkImage | None = None
+        self._sns_after_ctk_img: ctk.CTkImage | None = None
         self._build_layout()
 
     def _build_layout(self) -> None:
@@ -268,6 +269,14 @@ class SNSFeedPreviewFrame(ctk.CTkFrame):
             "caption_lbl": caption_lbl,
         }
 
+    @staticmethod
+    def _fit_size(img: Image.Image, max_w: int = 320, max_h: int = 220) -> tuple[int, int]:
+        iw, ih = img.size
+        if iw <= 0 or ih <= 0:
+            return (max_w, max_h)
+        scale = min(max_w / iw, max_h / ih)
+        return (max(1, int(iw * scale)), max(1, int(ih * scale)))
+
     def update_preview(
         self,
         before_image: Image.Image | None,
@@ -275,8 +284,6 @@ class SNSFeedPreviewFrame(ctk.CTkFrame):
         post: SNSFeedPost,
     ) -> None:
         """원본 및 보정 이미지와 보안 리포트 배지·SNS 피드 텍스트를 갱신합니다."""
-        self._photo_refs.clear()
-
         if post.security_report_badge.startswith("🛡️"):
             self.report_badge.configure(
                 text=post.security_report_badge,
@@ -295,17 +302,35 @@ class SNSFeedPreviewFrame(ctk.CTkFrame):
         hashtags_str = " ".join(post.hashtags)
         full_caption = f"{post.username}  {post.caption}\n{hashtags_str}"
 
-        for card_dict, img, loc_text in (
-            (self.before_card, before_image, post.before_location),
-            (self.after_card, after_image, post.after_location),
+        for is_before, card_dict, img, loc_text in (
+            (True, self.before_card, before_image, post.before_location),
+            (False, self.after_card, after_image, post.after_location),
         ):
             card_dict["user_lbl"].configure(text=f"{post.username} ({post.handle})")
             card_dict["loc_lbl"].configure(text=loc_text)
             card_dict["caption_lbl"].configure(text=full_caption)
 
             if img is not None:
-                ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(320, 220))
-                self._photo_refs.append(ctk_img)
-                card_dict["img_lbl"].configure(image=ctk_img, text="")
+                try:
+                    disp_img = img.copy()
+                    ctk_img = ctk.CTkImage(
+                        light_image=disp_img,
+                        dark_image=disp_img,
+                        size=self._fit_size(disp_img, 320, 220),
+                    )
+                    card_dict["img_lbl"].configure(image=ctk_img, text="")
+                    if is_before:
+                        self._sns_before_ctk_img = ctk_img
+                    else:
+                        self._sns_after_ctk_img = ctk_img
+                except Exception:
+                    pass
             else:
-                card_dict["img_lbl"].configure(image=None, text="보정 실행 후 표시됩니다")
+                try:
+                    card_dict["img_lbl"].configure(image="", text="보정 실행 후 표시됩니다")
+                except Exception:
+                    pass
+                if is_before:
+                    self._sns_before_ctk_img = None
+                else:
+                    self._sns_after_ctk_img = None
