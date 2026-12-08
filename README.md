@@ -4,7 +4,7 @@
 
 > 신분증·증명서·통장사본 같은 공문서부터 SNS 업로드 전 사진, 현장·행사 후기 사진까지 — 민감 정보를 **외부 서버로 전송하지 않고 내 PC 안에서** 탐지하고, 항목별로 *원본 유지 / 모자이크 / AI 자연 대체*를 선택해 공유 전에 비식별화하는 Windows 데스크톱 앱.
 
-<!-- ![Privacy Guard AI 실행 화면](docs/screenshot.png) -->
+![Privacy Guard AI 실행 화면](docs/screenshot.png)
 
 | 활용 축 | 대상 | 핵심 기능 |
 | :--- | :--- | :--- |
@@ -205,6 +205,7 @@ privacy-guard-ai/
 │   ├── sns_preview.py         # 공유 전 시연·보안 KPI 컴포넌트
 │   └── security_manager.py    # 경로 격리, .gitignore 점검, 로그 마스킹
 ├── docs/
+│   ├── screenshot.png
 │   ├── scenario_guide.md
 │   └── business_model.md
 ├── tests/
