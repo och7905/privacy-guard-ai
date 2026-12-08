@@ -12,12 +12,17 @@ security_manager.py - 로컬 보안 경로 격리 및 민감 로그 마스킹 �
 from __future__ import annotations
 
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
 # 프로젝트 루트 및 격리 디렉터리 정의 (절대 경로 하드코딩 금지)
-PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+# PyInstaller --onefile 실행 시에는 실행 파일(.exe)이 위치한 폴더에 outputs/ 및 local_vault/를 생성합니다.
+if getattr(sys, "frozen", False):
+    PROJECT_ROOT: Path = Path(sys.executable).resolve().parent
+else:
+    PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 OUTPUTS_DIR: Path = PROJECT_ROOT / "outputs"
 MASKED_OUTPUT_DIR: Path = OUTPUTS_DIR / "masked"
 AI_REPLACED_OUTPUT_DIR: Path = OUTPUTS_DIR / "ai_replaced"
