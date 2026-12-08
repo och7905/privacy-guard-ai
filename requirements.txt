@@ -1,7 +1,9 @@
-# Desktop GUI, Image & PDF Processing
+# Desktop GUI, Image & Multi-Format Document Processing (.pdf, .docx, .pptx)
 customtkinter>=5.2.2
 Pillow>=10.2.0
 pymupdf>=1.24.0
+python-docx>=1.1.0
+python-pptx>=1.0.0
 
 # On-Device Pretrained Vision & OCR Models (100% Local, No External API Calls)
 opencv-python>=4.9.0

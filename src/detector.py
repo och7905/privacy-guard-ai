@@ -115,7 +115,7 @@ class DetectedRegion:
 
 @dataclass
 class DetectionResult:
-    """단일 이미지(또는 PDF 페이지)에 대한 통합 로컬 프라이버시 탐지 결과."""
+    """단일 이미지(또는 PDF/문서 페이지)에 대한 통합 로컬 프라이버시 탐지 결과."""
 
     image_path: Path
     image_width: int
@@ -135,6 +135,20 @@ class DetectionResult:
     @property
     def contextual_cue_count(self) -> int:
         return sum(1 for r in self.regions if r.category == RiskCategory.CONTEXTUAL_CUE)
+
+
+@dataclass
+class TextSpanMatch:
+    """문서(.docx/.pptx/.txt/.md/.csv) 텍스트 내 로컬 탐지된 민감 문자열 구간."""
+
+    start: int
+    end: int
+    matched_text: str
+    label: str
+    category: RiskCategory
+    risk_level: RiskLevel
+    reason: str
+    recommended_action: str = "모자이크"
 
 
 @dataclass
@@ -164,7 +178,9 @@ _RE_DRIVER_NO = re.compile(
 _RE_ACCOUNT_HYPHEN = re.compile(r"\b\d{2,6}\s*[-]\s*\d{2,6}\s*[-]\s*\d{2,8}(?:\s*[-]\s*\d{1,4})?\b")
 _RE_LONG_DIGITS = re.compile(r"\b\d{10,14}\b")
 _RE_STUDENT_DIGITS = re.compile(r"\b(?:19|20)\d{5,8}\b")
-_RE_DOC_NO_EN = re.compile(r"(?i)\b(?:no\.?\s*[•:]?\s*\d{4,}|authentication\s*no\.?.*)")
+_RE_DOC_NO_EN = re.compile(r"(?i)^no[\s.•:]+[0-9!|Il]{4,}")
+_RE_AUTH_CODE = re.compile(r"(?i)(?:authent|thenticat|[A-Z0-9]{4}[-_][A-Z0-9]{4}[-_][A-Z0-9]{4})")
+_RE_EN_ROMAN_NAME = re.compile(r"^[A-Z][a-z]+,\s*[A-Z][a-z]+(?:-[A-Z][a-z]+)?$")
 _RE_MOBILE = re.compile(r"\b01[016789]\s*[-.]?\s*\d{3,4}\s*[-.]?\s*\d{4}\b")
 _RE_REGIONAL_TEL = re.compile(
     r"\b(?:02|0[3-6][1-5]|070|15\d{2}|16\d{2}|18\d{2})\s*[-.)]\s*\d{3,4}\s*[-.]?\s*\d{4}\b"
@@ -189,7 +205,7 @@ _ADDRESS_PROVINCES = (
 )
 _RE_ROAD_OR_LOT = re.compile(r"[가-힣0-9]{2,}(?:대로|번길|로|길|읍|면|동|리|가)(?:\s*\d+|\b)")
 _RE_ADDR_DETAIL_CONT = re.compile(r"(?:아파트|빌라|하우징|오피스텔|타워|맨션|\d+\s*동\s*\d+\s*호|\([가-힣0-9]+동)")
-_RE_EN_ADDRESS = re.compile(r"(?i)\b(?:\d+\s+[A-Za-z\-]+-ro|[A-Za-z\-]+-gu|republic\s+of\s+korea|residential\s+address)\b")
+_RE_EN_ADDRESS = re.compile(r"(?i)\b(?:\d+\s+[A-Za-z\-]+-ro|[A-Za-z\-]+-gu|residential\s+address)\b")
 
 _DOC_STRONG_KEYWORDS = (
     "주민등록증", "운전면허", "면허증", "재학증명", "증명서", "통장", "계좌번호",
@@ -248,6 +264,13 @@ _BOILERPLATE_IGNORE = {
     "위의사실을증명합니다", "위와같이재학하고있음을증명합니다",
     "1종보통", "2종보통", "1종대형", "조건", "간",
     "certificate", "sex", "male", "female", "nationality", "president",
+    "republicofkorea",
+}
+
+_BANK_COMMON_NON_NAMES = {
+    "입금", "출금", "이체", "급여", "결제", "카드", "이자", "합계", "잔액",
+    "예금", "신규", "정상", "지점", "안내", "확인", "발급", "고객", "번호",
+    "계좌", "은행", "과목", "종류", "통장", "거래", "내역", "원화", "별단",
 }
 
 
@@ -651,10 +674,11 @@ class PrivacyDetector:
             area = (x2 - x1) * (y2 - y1)
 
             if is_document:
+                face_lbl = "신분증 / 문서 증명사진 얼굴" if idx == 0 else "신분증 보조(홀로그램) 얼굴"
                 regions.append(
                     DetectedRegion(
                         region_id=f"face_{idx + 1}",
-                        label="신분증 / 문서 증명사진 얼굴",
+                        label=face_lbl,
                         category=RiskCategory.DIRECT_PII,
                         risk_level=RiskLevel.CRITICAL,
                         bbox=bbox,
@@ -664,7 +688,7 @@ class PrivacyDetector:
                     )
                 )
             else:
-                if idx == 0 and area >= width * height * 0.005:
+                if idx == 0 and (len(sorted_faces) == 1 or area >= width * height * 0.0025):
                     regions.append(
                         DetectedRegion(
                             region_id=f"face_{idx + 1}",
@@ -1007,8 +1031,13 @@ class PrivacyDetector:
                     consumed_indices.add(i)
                     continue
 
-                # (c-2) 신분증/면허증 단독 한글 성명 (2~4자)
-                if (is_id_or_driver or ssn_or_driver_boxes) and _RE_PURE_HANGUL_NAME.match(compact_clean):
+                # (c-2) 신분증/면허증 단독 한글 성명 (2~4자, 금융 통장 일반 용어 제외)
+                if (
+                    not is_bank_doc
+                    and (is_id_or_driver or ssn_or_driver_boxes)
+                    and _RE_PURE_HANGUL_NAME.match(compact_clean)
+                    and compact_clean not in _BANK_COMMON_NON_NAMES
+                ):
                     if not any(
                         compact_clean.endswith(suf)
                         for suf in ("증명", "면허", "보통", "대형", "소형", "특수", "학번", "주소", "은행", "검사", "기간")
@@ -1113,8 +1142,10 @@ class PrivacyDetector:
             )
 
         # 5) 영문/국문 문서 발급·진위확인 번호 (AUTHENTICATION NO 등)
-        if any(k in compact_low for k in ("문서번호", "발급번호", "증명번호", "authentication", "authenticat")) or re.search(
-            r"제\s*\d+.*호", raw
+        if (
+            any(k in compact_low for k in ("문서번호", "발급번호", "증명번호"))
+            or _RE_AUTH_CODE.search(raw)
+            or re.search(r"제\s*\d+.*호", raw)
         ):
             return DetectedRegion(
                 region_id="tmp",
@@ -1123,6 +1154,21 @@ class PrivacyDetector:
                 risk_level=RiskLevel.HIGH,
                 bbox=bbox,
                 reason="[로컬 OCR] 증명서 진위확인 번호 노출로 원본 문서 조회·검증 악용 위험이 있습니다.",
+                recommended_action="모자이크",
+            )
+
+        # 5-b) 관할 발급기관장 명의 (예: 울산광역시경찰청장, OO구청장 등 - '광역시' 주소 규칙보다 먼저 판별)
+        if any(
+            k in compact_low
+            for k in ("경찰청", "경표청장", "광역시경", "구청장", "시장", "군수", "총장", "세무서장")
+        ):
+            return DetectedRegion(
+                region_id="tmp",
+                label="발급기관 / 직인 명의",
+                category=RiskCategory.CONTEXTUAL_CUE,
+                risk_level=RiskLevel.HIGH,
+                bbox=bbox,
+                reason="[로컬 OCR] 발급기관 및 관할 지자체·경찰청 노출로 거주·취득 권역이 유추됩니다.",
                 recommended_action="모자이크",
             )
 
@@ -1196,10 +1242,11 @@ class PrivacyDetector:
                 recommended_action="AI 자연 대체",
             )
 
-        # 9) 성명 / 예금주 (라벨+값 일체형 또는 한글+한자 성명 표기)
+        # 9) 성명 / 예금주 (라벨+값 일체형, 한글+한자 표기, 영문 성명 표기)
         if (
             (is_document and _RE_HANJA_NAME.search(raw))
-            or (any(k in compact_low for k in ("성명", "예금주", "신청인", "name:")) and len(compact) > 3)
+            or (is_document and _RE_EN_ROMAN_NAME.match(raw))
+            or (any(k in compact_low for k in ("성명", "예금주", "신청인", "name:", "honggil-dong")) and len(compact) > 3)
         ):
             return DetectedRegion(
                 region_id="tmp",
@@ -1211,9 +1258,10 @@ class PrivacyDetector:
                 recommended_action="모자이크",
             )
 
-        # 10) 학번 / 등록번호 (국문 학번 및 영문 No. 202...)
+        # 10) 학번 / 등록번호 (국문 학번 및 영문 No. / Student ID)
         if (
             ("학번" in compact and any(c.isdigit() for c in compact))
+            or ("studentid" in compact_low and any(c.isdigit() for c in compact))
             or (is_document and not is_bank_doc and _RE_STUDENT_DIGITS.search(compact))
             or (is_document and _RE_DOC_NO_EN.search(raw))
         ):
@@ -1239,12 +1287,12 @@ class PrivacyDetector:
                 recommended_action="모자이크",
             )
 
-        # 12) 학교·학과 / 은행·지점 / 발급기관명 (국·영문)
+        # 12) 학교·학과 / 은행·지점 / 발급기관·직인·바코드 (국·영문)
         if any(
             k in compact_low
             for k in (
-                "대학교", "대학원", "학과", "학부", "전공", "고등학교", "중학교", "총장",
-                "university", "college", "dept.", "department", "engineering",
+                "대학교", "대학원", "학과", "학부", "전공", "고등학교", "중학교",
+                "university", "univ", "college", "dept.", "department", "engineering",
             )
         ):
             return DetectedRegion(
@@ -1259,8 +1307,8 @@ class PrivacyDetector:
         if any(
             k in compact_low
             for k in (
-                "은행", "뱅크", "금고", "신협", "지점", "경찰청", "경표청장", "광역시경",
-                "구청장", "시장", "군수", "주민센터", "세무서", "branch", "stamp", "signature", "barcode",
+                "은행", "뱅크", "금고", "신협", "지점", "주민센터", "세무서",
+                "branch", "stamp", "signature", "barcode", "seal",
             )
         ):
             return DetectedRegion(
@@ -1269,11 +1317,11 @@ class PrivacyDetector:
                 category=RiskCategory.CONTEXTUAL_CUE,
                 risk_level=RiskLevel.HIGH,
                 bbox=bbox,
-                reason="[로컬 OCR] 개설 지점 또는 관할 발급기관 노출로 거주·생활권이 유추됩니다.",
+                reason="[로컬 OCR] 개설 지점·직인·바코드 노출로 생활권 유추 및 위조 위험이 있습니다.",
                 recommended_action="모자이크",
             )
 
-        # 13) 일상/셀카 사진(비문서) 배경의 상호 간판·건물명 텍스트
+        # 13) 일상/셀카 사진(비문서) 배경의 상호 간판·건물명 텍스트 (간판 전체가 가려지도록 넉넉한 여백 부여)
         if not is_document:
             has_meaningful_chars = bool(re.search(r"[가-힣A-Za-z]{2,}", compact))
             if has_meaningful_chars and seg.height >= max(9, int(height * 0.012)):
@@ -1283,7 +1331,7 @@ class PrivacyDetector:
                     category=RiskCategory.CONTEXTUAL_CUE,
                     risk_level=RiskLevel.HIGH,
                     bbox=_pad_and_clamp_box(
-                        width, height, seg.x1, seg.y1, seg.x2, seg.y2, pad_x_ratio=0.06, pad_y_ratio=0.12
+                        width, height, seg.x1, seg.y1, seg.x2, seg.y2, pad_x_ratio=0.08, pad_y_ratio=0.18
                     ),
                     reason="[로컬 OCR] 배경 간판·상호·표지판 텍스트 검색으로 촬영 장소가 역추적될 수 있습니다.",
                     recommended_action="AI 자연 대체",
@@ -1531,3 +1579,278 @@ class PrivacyDetector:
         if any(r.risk_level == RiskLevel.MEDIUM for r in regions):
             return RiskLevel.MEDIUM
         return RiskLevel.LOW
+
+    # ==========================================================================
+    # 4. 다중 문서 포맷(.docx, .pptx, .txt, .md, .csv) 로컬 텍스트 스캐너
+    # ==========================================================================
+    def analyze_text_content(
+        self,
+        text: str,
+        field_hint: str | None = None,
+    ) -> list[TextSpanMatch]:
+        """
+        외부 전송 없이 로컬 정규식·문맥 규칙으로 텍스트 내 직접 개인정보 및
+        위치·학교·기관·기간 단서 구간(start, end)을 정밀 추출합니다.
+        """
+        if not text or not text.strip():
+            return []
+
+        candidates: list[TextSpanMatch] = []
+
+        # (pattern, group_idx, label, category, risk_level, reason, recommended_action)
+        rules: tuple[tuple[re.Pattern[str], int, str, RiskCategory, RiskLevel, str, str], ...] = (
+            (
+                re.compile(r"\b\d{6}\s*[-~]\s*[1-8*][0-9*]{6}\b"),
+                0,
+                "주민등록번호",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.CRITICAL,
+                "[로컬 텍스트탐지] 주민등록번호 노출로 명의도용 위험이 치명적입니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(r"(?:\d{2}|[가-힣]{2})\s*[-]\s*\d{2}\s*[-]\s*\d{5,6}\s*[-]\s*\d{1,2}"),
+                0,
+                "운전면허번호",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.CRITICAL,
+                "[로컬 텍스트탐지] 운전면허번호가 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(r"\b01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}\b"),
+                0,
+                "휴대전화 / 연락처",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.HIGH,
+                "[로컬 텍스트탐지] 개인 휴대전화번호가 직접 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+                0,
+                "이메일 주소",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.HIGH,
+                "[로컬 텍스트탐지] 개인 이메일 주소가 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(
+                    r"\b(?:02|0[3-6][1-5]|070|15\d{2}|16\d{2}|18\d{2})\s*[-.)]\s*\d{3,4}\s*[-.]?\s*\d{4}\b"
+                ),
+                0,
+                "지역·기관 전화번호 (위치 단서)",
+                RiskCategory.CONTEXTUAL_CUE,
+                RiskLevel.HIGH,
+                "[로컬 텍스트탐지] 지역/지점 유선번호를 통해 위치·소속이 역추적될 수 있습니다.",
+                "AI 자연 대체",
+            ),
+            (
+                re.compile(
+                    r"(?:(?:계좌|카드)(?:번호)?\s*[:：=]?\s*)(\d{2,6}-\d{2,6}-\d{2,8}(?:-\d{1,4})?|\d{10,14})"
+                ),
+                1,
+                "계좌번호 / 금융번호",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.CRITICAL,
+                "[로컬 텍스트탐지] 금융 계좌/카드 번호가 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(r"\b\d{3,6}-\d{2,6}-\d{4,8}(?:-\d{1,3})?\b"),
+                0,
+                "계좌번호 / 금융번호",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.CRITICAL,
+                "[로컬 텍스트탐지] 하이픈 형식 금융 계좌번호가 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(
+                    r"(?i)(?:(?:성\s*명|이\s*름|예금주(?:명)?|신청인|작성자|수신인|대표자|고객명|학생명|name(?:\s+in\s+full)?)\s*[:：=]\s*)([가-힣]{2,5}|[A-Z][a-z]+(?:[\s\-][A-Z][a-z]+)+)"
+                ),
+                1,
+                "성명 / 예금주",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.CRITICAL,
+                "[로컬 텍스트탐지] 개인 실명이 직접 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(
+                    r"(?i)(?:(?:생년월일|출생일|date\s+of\s+birth|dob)\s*[:：=]\s*)((?:19|20)\d{2}\s*[.년/\-]\s*\d{1,2}\s*[.월/\-]\s*\d{1,2}\s*일?)"
+                ),
+                1,
+                "생년월일",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.HIGH,
+                "[로컬 텍스트탐지] 생년월일 정보가 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(
+                    r"(?i)(?:(?:학\s*번|사\s*번|교\s*번|고객번호|student\s*id)\s*[:：=]\s*)([A-Za-z0-9\-]{5,15})"
+                ),
+                1,
+                "학번 / 사번 / 식별번호",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.CRITICAL,
+                "[로컬 텍스트탐지] 학번·사번 등 개인 고유번호가 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(
+                    r"(?i)(?:(?:문서번호|발급번호|증명번호|접수번호|authentication\s*no\.?)\s*[:：=]\s*)([A-Za-z0-9\-_]{5,28})"
+                ),
+                1,
+                "문서 / 발급번호",
+                RiskCategory.CONTEXTUAL_CUE,
+                RiskLevel.HIGH,
+                "[로컬 텍스트탐지] 문서 발급·진위확인 번호가 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(
+                    r"(?i)(?:(?:주\s*소|현주소|거주지|배송지|실거주지|address)\s*[:：=]\s*)([^\n\r|,\t]{5,70})"
+                ),
+                1,
+                "상세 주소",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.CRITICAL,
+                "[로컬 텍스트탐지] 상세 주소가 직접 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(
+                    r"(?:서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주)(?:특별시|광역시|특별자치시|특별자치도|도)?\s+[가-힣0-9]+(?:시|군|구)(?:\s+[가-힣0-9\-(),.]+){1,6}"
+                ),
+                0,
+                "상세 주소 (도로명/지번)",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.CRITICAL,
+                "[로컬 텍스트탐지] 행정구역 및 도로명·지번 주소가 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(
+                    r"(?:19|20)\d{2}\s*[.년/\-]\s*\d{1,2}\s*[.월/\-]\s*\d{1,2}\s*일?\s*[~~\-]\s*(?:(?:19|20)\d{2}\s*[.년/\-]\s*)?\d{1,2}\s*[.월/\-]\s*\d{1,2}\s*일?"
+                ),
+                0,
+                "유효 / 재학 / 계약 기간",
+                RiskCategory.CONTEXTUAL_CUE,
+                RiskLevel.HIGH,
+                "[로컬 텍스트탐지] 기간(시작~종료일) 정보로 이력 및 시점이 유추됩니다.",
+                "AI 자연 대체",
+            ),
+            (
+                re.compile(
+                    r"(?i)(?:(?:발급일(?:자)?|유효기간|적성검사(?:기간)?|재학기간|재직기간|계약기간|조회기간|개설일(?:자)?|기준일|입학일|졸업일|issue\s*date|period)\s*[:：=]\s*)([^\n\r|,\t]{6,40})"
+                ),
+                1,
+                "발급일 / 기간 정보",
+                RiskCategory.CONTEXTUAL_CUE,
+                RiskLevel.HIGH,
+                "[로컬 텍스트탐지] 발급일·기간 단서가 노출됩니다.",
+                "AI 자연 대체",
+            ),
+            (
+                re.compile(
+                    r"(?:(?:잔\s*액|급\s*여|연\s*봉|입금액?|출금액?|결제금액|거래금액)\s*[:：=]?\s*)(\d{1,3}(?:,\d{3})+\s*원?)"
+                ),
+                1,
+                "금융 거래금액 / 잔액",
+                RiskCategory.DIRECT_PII,
+                RiskLevel.HIGH,
+                "[로컬 텍스트탐지] 잔액·급여 등 민감 금융 금액이 노출됩니다.",
+                "모자이크",
+            ),
+            (
+                re.compile(
+                    r"[가-힣A-Za-z0-9]{2,16}(?:대학교|대학원|고등학교|중학교|초등학교|학부|학과)|\b[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2}\s+(?:University|College)\b"
+                ),
+                0,
+                "학교 / 학과 단서",
+                RiskCategory.CONTEXTUAL_CUE,
+                RiskLevel.HIGH,
+                "[로컬 텍스트탐지] 소속 학교·학과 단서로 생활권과 소속이 특정됩니다.",
+                "AI 자연 대체",
+            ),
+            (
+                re.compile(
+                    r"[가-힣A-Za-z0-9]{2,12}(?:은행|뱅크|금고|신협)(?:\s+[가-힣0-9]{1,10}지점)?|[가-힣]{2,12}(?:지방경찰청장?|경찰청장?|구청장|시장|군수|주민센터|세무서장?)"
+                ),
+                0,
+                "은행·지점 / 발급기관 단서",
+                RiskCategory.CONTEXTUAL_CUE,
+                RiskLevel.HIGH,
+                "[로컬 텍스트탐지] 거래 은행 지점 또는 관할 기관 단서가 노출됩니다.",
+                "AI 자연 대체",
+            ),
+        )
+
+        for pattern, grp, lbl, cat, r_lvl, rsn, act in rules:
+            for m in pattern.finditer(text):
+                s_idx, e_idx = m.span(grp)
+                val = text[s_idx:e_idx].strip()
+                if len(val) < 2:
+                    continue
+                # 앞뒤 공백 보정
+                lead_ws = len(text[s_idx:e_idx]) - len(text[s_idx:e_idx].lstrip())
+                trail_ws = len(text[s_idx:e_idx]) - len(text[s_idx:e_idx].rstrip())
+                s_clean = s_idx + lead_ws
+                e_clean = e_idx - trail_ws
+
+                # 일반 날짜(YYYY-MM-DD)나 휴대폰 번호가 하이픈 계좌번호로 중복 매칭되는 것 방지
+                if lbl == "계좌번호 / 금융번호" and grp == 0:
+                    if re.match(r"^(?:19|20)\d{2}-\d{1,2}-\d{1,2}$", val) or re.match(r"^01[016789]-", val) or re.match(r"^0\d{1,2}-\d{3,4}-\d{4}$", val):
+                        continue
+
+                candidates.append(
+                    TextSpanMatch(
+                        start=s_clean,
+                        end=e_clean,
+                        matched_text=text[s_clean:e_clean],
+                        label=lbl,
+                        category=cat,
+                        risk_level=r_lvl,
+                        reason=rsn,
+                        recommended_action=act,
+                    )
+                )
+
+        # 표/CSV 컬럼 헤더 힌트(field_hint)가 있고 셀 값 자체가 아직 매칭되지 않은 경우 보완
+        if not candidates and field_hint:
+            hint_norm = re.sub(r"[\s:：·\-_()]", "", field_hint).lower()
+            clean_val = text.strip()
+            if clean_val and clean_val.lower() not in _HEADER_ONLY_MAP and clean_val.lower() not in _BOILERPLATE_IGNORE:
+                if hint_norm in _HEADER_ONLY_MAP:
+                    lbl, cat, r_lvl, rsn = _HEADER_ONLY_MAP[hint_norm]
+                    s_idx = text.find(clean_val)
+                    candidates.append(
+                        TextSpanMatch(
+                            start=s_idx,
+                            end=s_idx + len(clean_val),
+                            matched_text=clean_val,
+                            label=lbl,
+                            category=cat,
+                            risk_level=r_lvl,
+                            reason=f"[로컬 표/CSV 탐지] {rsn}",
+                            recommended_action="AI 자연 대체" if cat == RiskCategory.CONTEXTUAL_CUE else "모자이크",
+                        )
+                    )
+
+        # 겹치는 스팬 정리 (위험도 높은 순 -> 길이 긴 순 우선)
+        level_rank = {RiskLevel.CRITICAL: 4, RiskLevel.HIGH: 3, RiskLevel.MEDIUM: 2, RiskLevel.LOW: 1}
+        candidates.sort(
+            key=lambda c: (level_rank.get(c.risk_level, 1), c.end - c.start),
+            reverse=True,
+        )
+        accepted: list[TextSpanMatch] = []
+        for cand in candidates:
+            if any(not (cand.end <= ex.start or cand.start >= ex.end) for ex in accepted):
+                continue
+            accepted.append(cand)
+
+        accepted.sort(key=lambda c: c.start)
+        return accepted

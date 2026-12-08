@@ -37,7 +37,12 @@ from src.detector import (
     RiskCategory,
     RiskLevel,
 )
-from src.doc_processor import DocumentProcessor, is_pdf_file
+from src.doc_processor import (
+    DocumentProcessError,
+    DocumentProcessor,
+    LoadedDocumentBundle,
+    is_multi_format_document,
+)
 from src.sanitizer import ImageSanitizer, SanitizeMode, SanitizeResult
 from src.security_manager import (
     ensure_isolated_dirs,
@@ -65,7 +70,7 @@ class PrivacyGuardApp(ctk.CTk):
         super().__init__()
         ensure_isolated_dirs()
 
-        self.title("Privacy Guard AI - SNS · PDF 프라이버시 보안 프로토타입 (v2)")
+        self.title("Privacy Guard AI — 문서·SNS·초상권 통합 로컬 보안 프로토타입")
         self.geometry("1150x760")
         self.minsize(1050, 700)
 
@@ -78,6 +83,7 @@ class PrivacyGuardApp(ctk.CTk):
 
         self.current_file_path: Path | None = None
         self.is_pdf_mode: bool = False
+        self.doc_bundle: LoadedDocumentBundle | None = None
         self.pdf_pages: list[Image.Image] = []
         self.current_page_idx: int = 0
         self.page_detections: dict[int, DetectionResult] = {}
@@ -108,12 +114,12 @@ class PrivacyGuardApp(ctk.CTk):
         left_frame.grid(row=0, column=0, sticky="nsew", padx=(12, 6), pady=(12, 6))
         left_frame.grid_propagate(False)
         left_frame.grid_columnconfigure(0, weight=1)
-        left_frame.grid_rowconfigure(6, weight=1)
+        left_frame.grid_rowconfigure(7, weight=1)
 
         ctk.CTkLabel(
             left_frame,
-            text="🛡️ Privacy Guard AI (이미지 + PDF)",
-            font=ctk.CTkFont(size=17, weight="bold"),
+            text="🛡️ Privacy Guard AI (문서·SNS·초상권)",
+            font=ctk.CTkFont(size=15, weight="bold"),
             anchor="w",
         ).grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
 
@@ -158,7 +164,7 @@ class PrivacyGuardApp(ctk.CTk):
 
         ctk.CTkLabel(
             sample_box,
-            text="1. 시나리오 샘플 / 이미지·PDF 선택",
+            text="1. 시나리오 샘플 / 이미지·문서·ZIP 열기",
             font=ctk.CTkFont(size=12, weight="bold"),
             anchor="w",
         ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(6, 4))
@@ -177,7 +183,7 @@ class PrivacyGuardApp(ctk.CTk):
 
         browse_btn = ctk.CTkButton(
             sample_box,
-            text="📂 이미지 / PDF 열기",
+            text="📂 파일 열기 (문서/ZIP)",
             height=26,
             fg_color=("gray75", "gray30"),
             hover_color=("gray65", "gray38"),
@@ -186,6 +192,32 @@ class PrivacyGuardApp(ctk.CTk):
         )
         browse_btn.grid(row=3, column=1, sticky="ew", padx=6, pady=(2, 6))
 
+        # 1-b) 3대 활용 시나리오 빠른 필터 / 가이드 바 (공문·문서 / SNS 단서 / 초상권(현장))
+        scenario_box = ctk.CTkFrame(left_frame, fg_color=("gray92", "gray18"), corner_radius=8)
+        scenario_box.grid(row=3, column=0, sticky="ew", padx=12, pady=(2, 2))
+        scenario_box.grid_columnconfigure(0, weight=1)
+
+        self.scenario_var = ctk.StringVar(value="공문·문서")
+        self.scenario_seg = ctk.CTkSegmentedButton(
+            scenario_box,
+            values=["공문·문서", "SNS 단서", "초상권(현장)"],
+            variable=self.scenario_var,
+            command=self._on_scenario_mode_changed,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        )
+        self.scenario_seg.grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 2))
+
+        self.scenario_guide_lbl = ctk.CTkLabel(
+            scenario_box,
+            text="공문·문서: 성명·주민/면허/계좌·주소·기간·직인·바코드 및 문서/ZIP 보호",
+            font=ctk.CTkFont(size=10),
+            text_color="gray",
+            wraplength=340,
+            justify="left",
+            anchor="w",
+        )
+        self.scenario_guide_lbl.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 6))
+
         self.selected_file_lbl = ctk.CTkLabel(
             left_frame,
             text="선택된 파일: 없음",
@@ -193,21 +225,21 @@ class PrivacyGuardApp(ctk.CTk):
             text_color="gray",
             anchor="w",
         )
-        self.selected_file_lbl.grid(row=3, column=0, sticky="ew", padx=14, pady=(2, 2))
+        self.selected_file_lbl.grid(row=4, column=0, sticky="ew", padx=14, pady=(2, 2))
 
         # 2) 자동 탐지 버튼
         self.detect_btn = ctk.CTkButton(
             left_frame,
             text="🔍 위험 요소 자동 탐지 실행",
-            height=32,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            height=30,
+            font=ctk.CTkFont(size=12, weight="bold"),
             command=self._run_detection_for_current_page,
         )
-        self.detect_btn.grid(row=4, column=0, sticky="ew", padx=12, pady=4)
+        self.detect_btn.grid(row=5, column=0, sticky="ew", padx=12, pady=3)
 
         # 3) 일괄 프리셋 버튼 3종 + 수동 영역 추가 버튼
         preset_frame = ctk.CTkFrame(left_frame, fg_color="transparent")
-        preset_frame.grid(row=5, column=0, sticky="ew", padx=12, pady=(2, 2))
+        preset_frame.grid(row=6, column=0, sticky="ew", padx=12, pady=(2, 2))
         preset_frame.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
         ctk.CTkButton(
@@ -222,7 +254,7 @@ class PrivacyGuardApp(ctk.CTk):
 
         ctk.CTkButton(
             preset_frame,
-            text="직접정보만",
+            text="직접·얼굴만",
             height=26,
             font=ctk.CTkFont(size=10),
             fg_color=("#DC2626", "#991B1B"),
@@ -232,7 +264,7 @@ class PrivacyGuardApp(ctk.CTk):
 
         ctk.CTkButton(
             preset_frame,
-            text="위치만 AI",
+            text="위치·배경 AI",
             height=26,
             font=ctk.CTkFont(size=10),
             fg_color=("#D97706", "#92400E"),
@@ -256,7 +288,7 @@ class PrivacyGuardApp(ctk.CTk):
             label_text="2. 탐지된 위험 요소 (항목별 보호 방식 선택)",
             label_font=ctk.CTkFont(size=12, weight="bold"),
         )
-        self.regions_scroll.grid(row=6, column=0, sticky="nsew", padx=12, pady=4)
+        self.regions_scroll.grid(row=7, column=0, sticky="nsew", padx=12, pady=4)
         self.regions_scroll.grid_columnconfigure(0, weight=1)
 
         # 5) 보정 실행 버튼
@@ -269,7 +301,7 @@ class PrivacyGuardApp(ctk.CTk):
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._run_sanitization,
         )
-        self.sanitize_btn.grid(row=7, column=0, sticky="ew", padx=12, pady=(4, 10))
+        self.sanitize_btn.grid(row=8, column=0, sticky="ew", padx=12, pady=(4, 10))
 
         # === 우측 메인 비교 & SNS 피드 시연 영역 ===
         right_frame = ctk.CTkFrame(self, corner_radius=10)
@@ -314,7 +346,7 @@ class PrivacyGuardApp(ctk.CTk):
         self.tabview.grid(row=1, column=0, sticky="nsew", padx=10, pady=(2, 8))
 
         self.compare_tab = self.tabview.add("원본 vs 보정 비교")
-        self.sns_tab = self.tabview.add("실제 SNS 피드 시연")
+        self.sns_tab = self.tabview.add("공유 전 시연 (SNS·현장·문서)")
 
         self._build_compare_tab()
         self._build_sns_tab()
@@ -404,7 +436,8 @@ class PrivacyGuardApp(ctk.CTk):
 
     def _select_file(self, path: Path) -> None:
         self.current_file_path = path
-        self.is_pdf_mode = is_pdf_file(path)
+        self.is_pdf_mode = is_multi_format_document(path)
+        self.doc_bundle = None
         self.pdf_pages.clear()
         self.current_page_idx = 0
         self.page_detections.clear()
@@ -412,6 +445,7 @@ class PrivacyGuardApp(ctk.CTk):
         self.page_after_images.clear()
         self.current_sanitize = None
         self.last_saved_pdf_path = None
+        self.current_before_img = None
         self.current_after_img = None
 
         self.selected_file_lbl.configure(text=f"선택된 파일: {to_safe_display_path(path)}")
@@ -419,13 +453,41 @@ class PrivacyGuardApp(ctk.CTk):
 
         if self.is_pdf_mode:
             try:
-                self.pdf_pages = self.doc_processor.render_pdf_pages(path)
-                self.doc_type_lbl.configure(text=f"미리보기 모드: PDF 문서 ({len(self.pdf_pages)}페이지)")
-                self.append_log(
-                    f"PDF 문서 로드 완료: {to_safe_display_path(path)} ({len(self.pdf_pages)}페이지)"
+                bundle = self.doc_processor.load_document_bundle(
+                    path, self.detector, self.sanitizer
                 )
+                self.doc_bundle = bundle
+                self.pdf_pages = [u.before_image for u in bundle.pages]
+                self.page_detections = {u.page_index: u.detection for u in bundle.pages}
+                for warn_msg in bundle.warnings:
+                    self.append_log(warn_msg, level="WARN")
+                total_det = sum(len(u.detection.regions) for u in bundle.pages)
+                self.append_log(
+                    f"문서/압축파일 로컬 분석 완료: {to_safe_display_path(path)} "
+                    f"(총 {len(bundle.pages)}단위, 민감 항목 {total_det}건)"
+                )
+            except DocumentProcessError as exc:
+                self.doc_type_lbl.configure(text="미리보기 모드: 파일 로드 오류")
+                self.append_log(f"문서 열기 안내: {exc}", level="WARN")
+                self._update_pdf_nav_controls()
+                self._populate_region_controls(
+                    DetectionResult(
+                        image_path=path,
+                        image_width=800,
+                        image_height=600,
+                        overall_risk_level=RiskLevel.LOW,
+                        detection_mode="error_safe",
+                    )
+                )
+                self._refresh_compare_views()
+                self._refresh_sns_preview()
+                return
             except Exception as exc:
-                self.append_log(f"PDF 로드 실패: {exc}", level="ERROR")
+                self.doc_type_lbl.configure(text="미리보기 모드: 파일 로드 오류")
+                self.append_log(f"문서 처리 중 예외 발생: {exc}", level="ERROR")
+                self._update_pdf_nav_controls()
+                self._refresh_compare_views()
+                self._refresh_sns_preview()
                 return
         else:
             self.doc_type_lbl.configure(text="미리보기 모드: 이미지")
@@ -436,11 +498,15 @@ class PrivacyGuardApp(ctk.CTk):
 
     def _browse_external_file(self) -> None:
         selected = filedialog.askopenfilename(
-            title="분석할 이미지 또는 PDF 문서 선택",
+            title="분석할 이미지·문서·압축파일 선택 (100% 로컬 처리)",
             filetypes=[
-                ("이미지 및 PDF 문서", "*.jpg *.jpeg *.png *.webp *.bmp *.pdf"),
+                (
+                    "지원하는 모든 파일",
+                    "*.jpg *.jpeg *.png *.webp *.bmp *.pdf *.docx *.pptx *.txt *.md *.csv *.zip",
+                ),
                 ("이미지 파일", "*.jpg *.jpeg *.png *.webp *.bmp"),
-                ("PDF 문서", "*.pdf"),
+                ("문서 파일 (PDF/Word/PPT/TXT/MD/CSV)", "*.pdf *.docx *.pptx *.txt *.md *.csv"),
+                ("ZIP 압축파일", "*.zip"),
             ],
         )
         if not selected:
@@ -489,22 +555,16 @@ class PrivacyGuardApp(ctk.CTk):
             return
 
         if self.is_pdf_mode:
-            if not self.pdf_pages:
+            if not self.pdf_pages or self.doc_bundle is None:
                 return
-            page_img = self.pdf_pages[self.current_page_idx]
-            if self.current_page_idx not in self.page_detections:
-                det = self.detector.analyze_pil_image(
-                    page_img, self.current_file_path, page_index=self.current_page_idx
-                )
-                self.page_detections[self.current_page_idx] = det
-                self.append_log(
-                    f"PDF {self.current_page_idx + 1}페이지 탐지 완료: "
-                    f"직접 {det.direct_pii_count}건, 맥락 {det.contextual_cue_count}건"
-                )
-            else:
-                det = self.page_detections[self.current_page_idx]
-            self.current_before_img = page_img
+            p_unit = self.doc_bundle.pages[self.current_page_idx]
+            self.doc_type_lbl.configure(text=f"미리보기: {p_unit.title}")
+            det = self.page_detections[self.current_page_idx]
+            self.current_before_img = p_unit.before_image
             self.current_after_img = self.page_after_images.get(self.current_page_idx)
+            self.append_log(
+                f"[{p_unit.title}] 직접 {det.direct_pii_count}건, 맥락 {det.contextual_cue_count}건 표시"
+            )
         else:
             det = self.detector.analyze_image(self.current_file_path)
             self.page_detections[0] = det
@@ -526,6 +586,19 @@ class PrivacyGuardApp(ctk.CTk):
         for widget in self.regions_scroll.winfo_children():
             widget.destroy()
         self.region_mode_vars.clear()
+
+        if not result.regions:
+            empty_lbl = ctk.CTkLabel(
+                self.regions_scroll,
+                text="✅ 자동 탐지된 개인정보/위치 단서가 없습니다.\n추가 보호가 필요하면 상단 '+ 수동 추가' 버튼을 눌러 영역을 지정하세요.",
+                font=ctk.CTkFont(size=11),
+                text_color="gray",
+                wraplength=310,
+                justify="left",
+                anchor="w",
+            )
+            empty_lbl.grid(row=0, column=0, sticky="ew", padx=8, pady=12)
+            return
 
         saved_modes = self.page_modes.get(self.current_page_idx, {})
 
@@ -612,10 +685,40 @@ class PrivacyGuardApp(ctk.CTk):
         self._save_current_page_modes()
         preset_names = {
             "all_mosaic": "전체 모자이크",
-            "direct_only": "직접 개인정보만 가리기",
-            "contextual_ai": "맥락적 위치 단서만 AI 자연 대체",
+            "direct_only": "직접·얼굴만 가리기",
+            "contextual_ai": "위치·배경만 AI 자연 대체",
         }
         self.append_log(f"일괄 프리셋 적용됨: [{preset_names.get(preset_key, preset_key)}]")
+
+    def _on_scenario_mode_changed(self, selected: str) -> None:
+        """3대 활용 시나리오(공문·문서 / SNS 단서 / 초상권(현장)) 전환 시 안내와 추천 보호 방식을 반영합니다."""
+        guides = {
+            "공문·문서": "공문·문서: 성명·주민/면허/계좌·주소·기간·직인·바코드 및 문서/ZIP 보호",
+            "SNS 단서": "SNS 단서: 본인 얼굴 유지 + 간판·도로명·배경 등 위치 유추 단서 AI 대체",
+            "초상권(현장)": "초상권(현장·행사): 현장스케치·사업단 후기 사진 내 다수 인물 얼굴 일괄 보호",
+        }
+        self.scenario_guide_lbl.configure(text=guides.get(selected, ""))
+
+        det = self._get_current_detection()
+        if det is not None and self.region_mode_vars:
+            for region in det.regions:
+                var = self.region_mode_vars.get(region.region_id)
+                if var is None:
+                    continue
+                if selected == "공문·문서":
+                    var.set(SanitizeMode.MOSAIC.value)
+                elif selected == "SNS 단서":
+                    if "본인 얼굴" in region.label:
+                        var.set(SanitizeMode.KEEP.value)
+                    elif region.category == RiskCategory.CONTEXTUAL_CUE or "행인" in region.label:
+                        var.set(SanitizeMode.AI_REPLACE.value)
+                elif selected == "초상권(현장)":
+                    if "얼굴" in region.label:
+                        var.set(SanitizeMode.MOSAIC.value)
+            self._save_current_page_modes()
+            self._refresh_sns_preview()
+
+        self.append_log(f"활용 시나리오 전환: [{selected}]")
 
     def _open_manual_region_dialog(self) -> None:
         """자동 탐지가 놓친 영역을 사용자가 마우스 드래그로 직접 지정·추가하는 팝업 창."""
@@ -793,49 +896,37 @@ class PrivacyGuardApp(ctk.CTk):
             self.append_log(note)
 
     def _sanitize_all_pdf_pages(self) -> None:
-        """PDF의 모든 페이지를 보정한 뒤 단일 보안 PDF 파일로 병합 저장합니다."""
-        if not self.pdf_pages or self.current_file_path is None:
+        """다중 문서(.pdf/.docx/.pptx/.txt/.md/.csv/.zip) 전체 항목을 로컬 비식별화해 outputs/에 저장합니다."""
+        if not self.pdf_pages or self.current_file_path is None or self.doc_bundle is None:
+            self.append_log("유효한 문서 데이터가 로드되지 않았습니다.", level="WARN")
             return
 
-        sanitized_pages: list[Image.Image] = []
-        total_mosaic = 0
-        total_ai = 0
-        total_kept = 0
-
-        for idx, page_img in enumerate(self.pdf_pages):
-            if idx not in self.page_detections:
-                self.page_detections[idx] = self.detector.analyze_pil_image(
-                    page_img, self.current_file_path, page_index=idx
+        try:
+            out_doc_path, after_imgs, total_mosaic, total_ai, total_kept = (
+                self.doc_processor.export_sanitized_bundle(
+                    bundle=self.doc_bundle,
+                    page_modes=self.page_modes,
+                    detector=self.detector,
+                    sanitizer=self.sanitizer,
                 )
-            det = self.page_detections[idx]
-            modes = self.page_modes.get(
-                idx, {r.region_id: r.recommended_action for r in det.regions}
             )
-            self.page_modes[idx] = modes
+        except Exception as exc:
+            self.append_log(f"문서 보정 저장 중 오류가 발생했습니다: {exc}", level="ERROR")
+            return
 
-            out_img, _, m_cnt, ai_cnt, k_cnt, _ = self.sanitizer.sanitize_pil_image(
-                page_img, det.regions, modes
-            )
-            sanitized_pages.append(out_img)
-            self.page_after_images[idx] = out_img
-            total_mosaic += m_cnt
-            total_ai += ai_cnt
-            total_kept += k_cnt
+        for idx, out_im in enumerate(after_imgs):
+            self.page_after_images[idx] = out_im
 
-        out_pdf_path = self.doc_processor.build_output_pdf_path(
-            self.current_file_path, has_ai_replaced=(total_ai > 0)
-        )
-        self.doc_processor.save_images_as_pdf(sanitized_pages, out_pdf_path)
-        self.last_saved_pdf_path = out_pdf_path
+        self.last_saved_pdf_path = out_doc_path
         self.current_after_img = self.page_after_images.get(self.current_page_idx)
 
-        safe_out = to_safe_display_path(out_pdf_path)
-        self.output_status_lbl.configure(text=f"PDF 저장 완료: {safe_out}")
+        safe_out = to_safe_display_path(out_doc_path)
+        self.output_status_lbl.configure(text=f"문서 저장 완료: {safe_out}")
         self._refresh_compare_views()
         self._refresh_sns_preview()
 
         self.append_log(
-            f"보안 PDF 병합 저장 완료 ({len(sanitized_pages)}페이지) -> {safe_out} "
+            f"보안 문서/압축 저장 완료 ({len(after_imgs)}단위) -> {safe_out} "
             f"(모자이크 {total_mosaic}건, AI 대체 {total_ai}건, 원본 유지 {total_kept}건)"
         )
 
@@ -910,7 +1001,12 @@ class PrivacyGuardApp(ctk.CTk):
             if self.current_after_img is not None
             else None
         )
-        post = build_sns_post_data(det, self.current_sanitize, applied_modes_override=applied_override)
+        post = build_sns_post_data(
+            det,
+            self.current_sanitize,
+            applied_modes_override=applied_override,
+            active_scenario_hint=self.scenario_var.get(),
+        )
         self.sns_preview_frame.update_preview(
             before_image=self.current_before_img,
             after_image=self.current_after_img,

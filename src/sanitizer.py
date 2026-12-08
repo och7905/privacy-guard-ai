@@ -103,6 +103,58 @@ def create_placeholder_preview_image(
     return img
 
 
+def sanitize_text_span(original_value: str, label: str, mode: str | SanitizeMode) -> str:
+    """
+    문서(.docx/.pptx/.txt/.md/.csv) 내 민감 텍스트 조각을 선택된 모드에 맞게 로컬 비식별화합니다.
+    - `원본 유지`: 원문 그대로 유지
+    - `모자이크`: 글자 길이/형식에 맞춘 블록 마스킹(`███`, `******`)
+    - `AI 자연 대체`: 문맥과 문서 레이아웃을 해치지 않는 자연스러운 가상/가명 데이터로 치환
+    """
+    norm = ImageSanitizer._normalize_mode(mode)
+    if norm == SanitizeMode.KEEP:
+        return original_value
+
+    if norm == SanitizeMode.MOSAIC:
+        # 하이픈/공백 구분자는 유지하고 문자/숫자를 블록 문자로 가려 가독성과 보안 동시 확보
+        masked_chars = [ch if ch in ("-", " ", "@", ".") else "█" for ch in original_value]
+        res = "".join(masked_chars)
+        return res if "█" in res else ("█" * max(4, len(original_value)))
+
+    # AI 자연 대체 (문맥 보존형 가상/가명 데이터 치환)
+    lbl = label.lower()
+    if "주민등록" in lbl:
+        return "990101-*******"
+    if "면허" in lbl:
+        return "11-00-000000-00"
+    if "계좌" in lbl or "금융번호" in lbl:
+        return "000-0000-0000-00"
+    if "휴대전화" in lbl or "연락처" in lbl:
+        return "010-0000-0000"
+    if "전화번호" in lbl:
+        return "02-000-0000"
+    if "이메일" in lbl:
+        return "privacy_user@example.com"
+    if "성명" in lbl or "예금주" in lbl:
+        return "Hong Gil-dong" if original_value.isascii() else "홍길동"
+    if "생년월일" in lbl:
+        return "2000.01.01"
+    if "학번" in lbl or "사번" in lbl or "식별번호" in lbl:
+        return "ID-20260000"
+    if "문서" in lbl or "발급번호" in lbl:
+        return "DOC-0000-0000"
+    if "주소" in lbl:
+        return "서울특별시 중구 세종대로 110 (가상주소)"
+    if "기간" in lbl or "발급일" in lbl:
+        return "2026.01.01 ~ 2026.12.31" if ("~" in original_value or "-" in original_value[5:]) else "2026.01.01"
+    if "금액" in lbl or "잔액" in lbl:
+        return "000,000원"
+    if "학교" in lbl or "학과" in lbl:
+        return "한국대학교 미래학부"
+    if "은행" in lbl or "지점" in lbl or "기관" in lbl:
+        return "한국은행 중앙지점"
+    return "[비식별 대체 항목]"
+
+
 class ImageSanitizer:
     """선택적 모자이크 및 고도화된 AI 자연 대체 이미지 보정기."""
 
@@ -157,12 +209,11 @@ class ImageSanitizer:
     def apply_mosaic(
         self, image: Image.Image, region: DetectedRegion, block_size: int | None = None
     ) -> Image.Image:
-        """선택 영역 내부 픽셀을 해상도 비례 블록 모자이크 + 블러 처리해 완전히 판독 불가하게 만듭니다."""
+        """선택 영역 내부를 해상도 비례 블록 모자이크 처리하고 모서리 경계를 깔끔하게 마감합니다."""
         x1, y1, x2, y2 = self._clamp_region_box(image, region)
         w = max(2, x2 - x1)
         h = max(2, y2 - y1)
         base_block = block_size or self.mosaic_block_size
-        # 고해상도 이미지에서도 글자/얼굴이 읽히지 않도록 짧은 변 기준 최대 12블록 이하로 강제
         effective_block = max(base_block, min(w, h) // 10)
 
         crop = image.crop((x1, y1, x2, y2))
@@ -170,10 +221,18 @@ class ImageSanitizer:
         small_h = max(2, min(12, h // effective_block))
         pixelated = crop.resize((small_w, small_h), resample=Image.Resampling.BILINEAR)
         pixelated = pixelated.resize((w, h), resample=Image.Resampling.NEAREST)
-        pixelated = pixelated.filter(ImageFilter.GaussianBlur(radius=2.0))
+        pixelated = pixelated.filter(ImageFilter.GaussianBlur(radius=1.8))
+
+        # 중심부는 100% 불투명하게 가리고 라운드 모서리 최외곽 1.5px만 부드럽게 안티앨리어싱 마감
+        mask = Image.new("L", (w, h), 0)
+        m_draw = ImageDraw.Draw(mask)
+        corner_r = min(6, w // 5, h // 5)
+        m_draw.rounded_rectangle([0, 0, w - 1, h - 1], radius=corner_r, fill=255)
+        if w > 12 and h > 12:
+            mask = mask.filter(ImageFilter.GaussianBlur(radius=0.7))
 
         result = image.copy()
-        result.paste(pixelated, (x1, y1))
+        result.paste(pixelated, (x1, y1), mask=mask)
         return result
 
     def _call_ai_inpainting_hook(
@@ -199,66 +258,89 @@ class ImageSanitizer:
     ) -> tuple[Image.Image, bool]:
         """
         선택 영역을 주변 배경 색감·조명 방향·질감과 자연스럽게 어우러지도록 대체합니다.
-        1) 외부 AI 인페인팅 훅 호출 시도
-        2) 폴백: 상하좌우 경계 색상 기반 2D 방향성 그라데이션 + 미세 텍스처 노이즈 + 페더링 블렌딩
+        - 원본 민감 영역 `(x1, y1, x2, y2)` 내부는 100% 불투명하게 완전히 덮어 글자 비침을 차단하고,
+          바깥쪽으로 확장한 경계 여백(`margin`) 구간에서만 소프트 페더링 블렌딩을 수행해 사각 경계선을 없앱니다.
         """
         hook_result = self._call_ai_inpainting_hook(image, region)
         if hook_result is not None:
             return hook_result, True
 
         x1, y1, x2, y2 = self._clamp_region_box(image, region)
-        w = max(2, x2 - x1)
-        h = max(2, y2 - y1)
+        core_w = max(2, x2 - x1)
+        core_h = max(2, y2 - y1)
         img_w, img_h = image.size
-        band = 10
 
-        # 상·하·좌·우 경계 띠에서 조명/배경 색상 각각 추출
-        top_c = self._sample_edge_color(image, (x1, max(0, y1 - band), x2, max(1, y1)))
-        bot_c = self._sample_edge_color(image, (x1, min(img_h - 1, y2), x2, min(img_h, y2 + band)))
-        left_c = self._sample_edge_color(image, (max(0, x1 - band), y1, max(1, x1), y2))
-        right_c = self._sample_edge_color(image, (min(img_w - 1, x2), y1, min(img_w, x2 + band), y2))
+        # 바깥쪽 블렌딩 마진 (원본 텍스트 영역 바깥에서 자연스럽게 스며들도록 확장)
+        margin = max(4, min(12, min(core_w, core_h) // 5))
+        ex1 = max(0, x1 - margin)
+        ey1 = max(0, y1 - margin)
+        ex2 = min(img_w, x2 + margin)
+        ey2 = min(img_h, y2 + margin)
+        ew = max(2, ex2 - ex1)
+        eh = max(2, ey2 - ey1)
 
-        # 2x2 코너 색상을 양선형 보간(BICUBIC)해 주변 조명과 일치하는 2D 방향성 그라데이션 생성
-        tl = tuple((top_c[i] + left_c[i]) // 2 for i in range(3))
-        tr = tuple((top_c[i] + right_c[i]) // 2 for i in range(3))
-        bl = tuple((bot_c[i] + left_c[i]) // 2 for i in range(3))
-        br = tuple((bot_c[i] + right_c[i]) // 2 for i in range(3))
+        band = 12
+        # 확장 영역 바깥쪽 상·하·좌·우 8분할 주변 색상 샘플링 (3x3 그리드로 정밀 조명 보간)
+        mx = (ex1 + ex2) // 2
+        my = (ey1 + ey2) // 2
+        tl_c = self._sample_edge_color(image, (ex1, max(0, ey1 - band), mx, max(1, ey1)))
+        tr_c = self._sample_edge_color(image, (mx, max(0, ey1 - band), ex2, max(1, ey1)))
+        bl_c = self._sample_edge_color(image, (ex1, min(img_h - 1, ey2), mx, min(img_h, ey2 + band)))
+        br_c = self._sample_edge_color(image, (mx, min(img_h - 1, ey2), ex2, min(img_h, ey2 + band)))
+        lc = self._sample_edge_color(image, (max(0, ex1 - band), ey1, max(1, ex1), ey2))
+        rc = self._sample_edge_color(image, (min(img_w - 1, ex2), ey1, min(img_w, ex2 + band), ey2))
 
-        corner_grid = Image.new("RGB", (2, 2))
-        corner_grid.putpixel((0, 0), tl)
-        corner_grid.putpixel((1, 0), tr)
-        corner_grid.putpixel((0, 1), bl)
-        corner_grid.putpixel((1, 1), br)
-        grad_patch = corner_grid.resize((w, h), resample=Image.Resampling.BICUBIC)
+        c00 = tuple((tl_c[i] + lc[i]) // 2 for i in range(3))
+        c10 = tuple((tl_c[i] + tr_c[i]) // 2 for i in range(3))
+        c20 = tuple((tr_c[i] + rc[i]) // 2 for i in range(3))
+        c01 = lc
+        c11 = tuple((c10[i] + bl_c[i] + br_c[i] + lc[i] + rc[i]) // 5 for i in range(3))
+        c21 = rc
+        c02 = tuple((bl_c[i] + lc[i]) // 2 for i in range(3))
+        c12 = tuple((bl_c[i] + br_c[i]) // 2 for i in range(3))
+        c22 = tuple((br_c[i] + rc[i]) // 2 for i in range(3))
 
-        # 인위적 단색 느낌을 없애기 위해 미세한 유기적 질감(Grain) 추가
-        noise_l = Image.effect_noise((w, h), sigma=5.0)
+        grid3 = Image.new("RGB", (3, 3))
+        for gx, gy, col in (
+            (0, 0, c00), (1, 0, c10), (2, 0, c20),
+            (0, 1, c01), (1, 1, c11), (2, 1, c21),
+            (0, 2, c02), (1, 2, c12), (2, 2, c22),
+        ):
+            grid3.putpixel((gx, gy), col)
+        grad_patch = grid3.resize((ew, eh), resample=Image.Resampling.BICUBIC)
+
+        # 미세한 유기적 배경 질감(Grain) 결합
+        noise_l = Image.effect_noise((ew, eh), sigma=4.5)
         noise_rgb = Image.merge("RGB", (noise_l, noise_l, noise_l))
-        synth_patch = Image.blend(grad_patch, noise_rgb, alpha=0.06).filter(
-            ImageFilter.GaussianBlur(radius=1.1)
+        synth_patch = Image.blend(grad_patch, noise_rgb, alpha=0.05).filter(
+            ImageFilter.GaussianBlur(radius=1.2)
         )
 
-        # 간판·표지판 등 맥락 단서는 주변 톤과 어울리는 깔끔한 무지 디자인 보드로 정리
-        if region.category == RiskCategory.CONTEXTUAL_CUE:
-            mean_rgb = tuple((top_c[i] + bot_c[i] + left_c[i] + right_c[i]) // 4 for i in range(3))
-            border_tone = tuple(max(0, c - 18) for c in mean_rgb)
-            draw = ImageDraw.Draw(synth_patch)
-            draw.rounded_rectangle(
-                [5, 5, max(7, w - 6), max(7, h - 6)],
-                radius=10,
-                outline=border_tone,
-                width=2,
-            )
+        # 페더링 마스크: 확장 패치 전체에 둥근 사각형을 그린 뒤 가우시안 블러 후 중심 코어는 255로 고정
+        mask = Image.new("L", (ew, eh), 0)
+        m_draw = ImageDraw.Draw(mask)
+        inset = max(1, margin // 2)
+        m_draw.rounded_rectangle(
+            [inset, inset, max(inset + 1, ew - 1 - inset), max(inset + 1, eh - 1 - inset)],
+            radius=max(4, margin),
+            fill=255,
+        )
+        mask = mask.filter(ImageFilter.GaussianBlur(radius=max(1.5, margin * 0.45)))
 
-        # 영역 내부 픽셀이 비치지 않도록 100% 불투명(255)으로 덮고 최외곽 2px만 미세 블렌딩
-        mask = Image.new("L", (w, h), 255)
-        if w > 8 and h > 8:
-            mask_draw = ImageDraw.Draw(mask)
-            mask_draw.rectangle([0, 0, w - 1, h - 1], outline=210, width=2)
-            mask = mask.filter(ImageFilter.GaussianBlur(radius=0.8))
+        # 원본 민감 영역(core) 내부는 글자가 절대 비치지 않도록 불투명도 255 보장
+        cx1 = x1 - ex1
+        cy1 = y1 - ey1
+        cx2 = cx1 + core_w
+        cy2 = cy1 + core_h
+        core_draw = ImageDraw.Draw(mask)
+        core_draw.rounded_rectangle(
+            [cx1, cy1, max(cx1 + 1, cx2 - 1), max(cy1 + 1, cy2 - 1)],
+            radius=min(6, core_w // 5, core_h // 5),
+            fill=255,
+        )
 
         result = image.copy()
-        result.paste(synth_patch, (x1, y1), mask=mask)
+        result.paste(synth_patch, (ex1, ey1), mask=mask)
         return result, False
 
     def sanitize_pil_image(

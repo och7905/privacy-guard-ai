@@ -30,7 +30,10 @@ LOCAL_MODELS_DIR: Path = LOCAL_VAULT_DIR / "models"
 VAULT_CONFIG_PATH: Path = LOCAL_VAULT_DIR / "config.json"
 GITIGNORE_PATH: Path = PROJECT_ROOT / ".gitignore"
 
-SUPPORTED_SAMPLE_EXTENSIONS: tuple[str, ...] = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".pdf")
+SUPPORTED_SAMPLE_EXTENSIONS: tuple[str, ...] = (
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp",
+    ".pdf", ".docx", ".pptx", ".txt", ".md", ".csv", ".zip",
+)
 
 REQUIRED_GITIGNORE_ENTRIES: tuple[str, ...] = (
     "test_samples/",

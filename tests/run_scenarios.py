@@ -19,7 +19,12 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from src.detector import PrivacyDetector
-from src.doc_processor import DocumentProcessor, create_synthetic_test_pdf, is_pdf_file
+from src.doc_processor import (
+    DocumentProcessError,
+    DocumentProcessor,
+    create_synthetic_test_pdf,
+    is_pdf_file,
+)
 from src.sanitizer import ImageSanitizer
 from src.security_manager import (
     LOCAL_VAULT_DIR,
@@ -168,6 +173,113 @@ def run_pdf_pipeline_test(
     }
 
 
+def run_extended_formats_test(
+    detector: PrivacyDetector, sanitizer: ImageSanitizer
+) -> None:
+    """`.docx`, `.pptx`, `.txt`, `.md`, `.csv`(cp949), `.zip` 및 손상/빈 파일 방어를 일괄 검증합니다."""
+    import io
+    import zipfile
+    import docx  # type: ignore[import-not-found]
+    from docx.shared import Inches  # type: ignore[import-not-found]
+    import pptx  # type: ignore[import-not-found]
+    from pptx.util import Inches as PptInches  # type: ignore[import-not-found]
+    from PIL import Image, ImageDraw
+
+    print("\n=== [3/3] 확장 문서 포맷(.docx, .pptx, .txt, .md, .csv, .zip) 로컬 점검 ===")
+    processor = DocumentProcessor(dpi=150)
+    work_dir = LOCAL_VAULT_DIR / "_ext_format_samples"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # 테스트용 내장 민감 이미지(붉은 직인 + 주민번호 텍스트) 생성
+    emb_img_path = work_dir / "embedded_id_stamp.png"
+    im = Image.new("RGB", (480, 220), (250, 250, 252))
+    dr = ImageDraw.Draw(im)
+    dr.text((24, 36), "성명: 홍길동  주민등록번호: 990101-1234567", fill=(20, 20, 20))
+    dr.ellipse([350, 60, 430, 140], outline=(210, 30, 30), width=6)
+    im.save(emb_img_path)
+
+    # 1) TXT & MD
+    txt_path = work_dir / "sample_note.txt"
+    txt_path.write_text(
+        "성명: 오창현\n주민등록번호: 000512-3456789\n주소: 대전광역시 동구 대학로 62\n재학기간: 2023.03.02 ~ 2026.12.31\n소속: 대전대학교 컴퓨터공학과\n",
+        encoding="utf-8",
+    )
+    md_path = work_dir / "sample_profile.md"
+    md_path.write_text(
+        "# 지원자 요약\n- 이름: 김철수\n- 연락처: 010-9876-5432\n- 이메일: chulsoo@test.kr\n- 계좌번호: 110-456-789012 (신한은행 역삼지점)\n",
+        encoding="utf-8",
+    )
+
+    # 2) CSV (CP949 인코딩 복원 및 컬럼 헤더 매칭 검증)
+    csv_path = work_dir / "sample_members_cp949.csv"
+    csv_content = "성명,학번,주소,발급일자\n이영희,20241122,서울특별시 강남구 테헤란로 152,2026.05.10\n"
+    csv_path.write_bytes(csv_content.encode("cp949"))
+
+    # 3) DOCX (문단 + 표 + 삽입 이미지)
+    docx_path = work_dir / "sample_resume.docx"
+    wdoc = docx.Document()
+    wdoc.add_paragraph("입사지원서 - 성명: 박민수 / 연락처: 010-2222-3333")
+    wtbl = wdoc.add_table(rows=2, cols=3)
+    wtbl.rows[0].cells[0].text = "예금주"
+    wtbl.rows[0].cells[1].text = "계좌번호"
+    wtbl.rows[0].cells[2].text = "유효기간"
+    wtbl.rows[1].cells[0].text = "박민수"
+    wtbl.rows[1].cells[1].text = "3333-01-9876543"
+    wtbl.rows[1].cells[2].text = "2024.01.01 ~ 2027.12.31"
+    wdoc.add_picture(str(emb_img_path), width=Inches(3.2))
+    wdoc.save(docx_path)
+
+    # 4) PPTX (슬라이드 텍스트 + 표 + 삽입 그림)
+    pptx_path = work_dir / "sample_pitch.pptx"
+    prs = pptx.Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    tb = slide.shapes.add_textbox(PptInches(0.5), PptInches(0.4), PptInches(7.5), PptInches(1.2))
+    tb.text_frame.text = "발표자 성명: 최지훈 | 소속: 한국대학교 소프트웨어학과 | 전화: 02-345-6789"
+    ptbl_shape = slide.shapes.add_table(2, 2, PptInches(0.5), PptInches(1.8), PptInches(6.0), PptInches(1.2))
+    ptbl = ptbl_shape.table
+    ptbl.cell(0, 0).text = "주소"
+    ptbl.cell(0, 1).text = "문서번호"
+    ptbl.cell(1, 0).text = "부산광역시 해운대구 센텀중앙로 97"
+    ptbl.cell(1, 1).text = "DOC-2026-9981"
+    slide.shapes.add_picture(str(emb_img_path), PptInches(0.5), PptInches(3.3), width=PptInches(3.5))
+    prs.save(pptx_path)
+
+    # 5) ZIP (텍스트 + CP949 CSV + 이미지 복합 압축)
+    zip_path = work_dir / "sample_bundle.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.write(txt_path, arcname="docs/note.txt")
+        zf.write(csv_path, arcname="data/members.csv")
+        zf.write(emb_img_path, arcname="images/stamp.png")
+
+    for target in (txt_path, md_path, csv_path, docx_path, pptx_path, zip_path):
+        bundle = processor.load_document_bundle(target, detector, sanitizer)
+        total_reg = sum(len(u.detection.regions) for u in bundle.pages)
+        direct_c = sum(u.detection.direct_pii_count for u in bundle.pages)
+        ctx_c = sum(u.detection.contextual_cue_count for u in bundle.pages)
+        assert total_reg > 0, f"{target.name} 탐지 항목이 0건입니다."
+
+        out_file, after_imgs, m_c, a_c, _ = processor.export_sanitized_bundle(
+            bundle, page_modes={}, detector=detector, sanitizer=sanitizer
+        )
+        assert out_file.is_file() and out_file.stat().st_size > 0, f"{target.name} 출력 파일 생성 실패"
+        assert len(after_imgs) == len(bundle.pages)
+        print(
+            safe_log(
+                f"[{target.suffix.upper()}] {len(bundle.pages)}단위 | 탐지 {total_reg}건 "
+                f"(직접 {direct_c}, 맥락 {ctx_c}) | 모자이크 {m_c} / AI대체 {a_c} -> {to_safe_display_path(out_file)}"
+            )
+        )
+
+    # 6) 손상/빈 파일 안전 예외 처리 검증
+    corrupt_docx = work_dir / "corrupt.docx"
+    corrupt_docx.write_bytes(b"corrupted_zip_header_bytes")
+    try:
+        processor.load_document_bundle(corrupt_docx, detector, sanitizer)
+        raise AssertionError("손상된 .docx에서 DocumentProcessError가 발생해야 합니다.")
+    except DocumentProcessError as exc:
+        print(safe_log(f"[예외방어 검증 OK] 손상 문서 안전 차단: {exc}"))
+
+
 def main() -> None:
     ensure_isolated_dirs()
     missing_ignores = verify_gitignore_security()
@@ -182,7 +294,8 @@ def main() -> None:
 
     run_scenarios(detector, sanitizer)
     run_pdf_pipeline_test(detector, sanitizer)
-    print("\n=== 온디바이스 로컬 탐지 전체 검증 완료 ===")
+    run_extended_formats_test(detector, sanitizer)
+    print("\n=== 온디바이스 로컬 탐지 (이미지 + 다중 문서 7종) 전체 검증 완료 ===")
 
 
 if __name__ == "__main__":
