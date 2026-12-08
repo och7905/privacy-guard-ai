@@ -64,11 +64,10 @@ class PrivacyGuardApp(ctk.CTk):
 
     def __init__(self) -> None:
         super().__init__()
+        self.withdraw()
         ensure_isolated_dirs()
 
         self.title("Privacy Guard AI — 문서·SNS·초상권 통합 로컬 보안")
-        self.geometry("1150x760")
-        self.minsize(1050, 700)
 
         ctk.set_appearance_mode("System")
         ctk.set_default_color_theme("blue")
@@ -99,6 +98,27 @@ class PrivacyGuardApp(ctk.CTk):
         self._build_ui()
         self._startup_security_check()
         self._show_initial_state()
+        self._center_window(1150, 760)
+        self.deiconify()
+
+    def _center_window(self, target_w: int = 1150, target_h: int = 760) -> None:
+        """모니터 해상도와 Windows 배율을 고려해 작업 영역(90% 이내)으로 창 크기를 보정하고 화면 정중앙에 배치합니다."""
+        self.update_idletasks()
+        screen_w = max(800, self.winfo_screenwidth())
+        screen_h = max(600, self.winfo_screenheight())
+
+        max_w = int(screen_w * 0.90)
+        max_h = int(screen_h * 0.90)
+        win_w = min(target_w, max_w)
+        win_h = min(target_h, max_h)
+
+        min_w = min(1050, max_w)
+        min_h = min(680, max_h)
+        self.minsize(min_w, min_h)
+
+        pos_x = max(0, (screen_w - win_w) // 2)
+        pos_y = max(0, (screen_h - win_h) // 2)
+        self.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
 
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=0, minsize=390)
@@ -769,13 +789,19 @@ class PrivacyGuardApp(ctk.CTk):
         """자동 탐지가 놓친 영역을 사용자가 마우스 드래그로 직접 지정·추가하는 팝업 창."""
         det = self._get_current_detection()
         if det is None or self.current_before_img is None:
-            self.append_log("먼저 이미지 또는 PDF를 불러와 탐지를 실행하세요.", level="WARN")
+            self.append_log("먼저 파일을 열어 위험 요소 탐지를 실행하세요.", level="WARN")
             return
 
         dlg = ctk.CTkToplevel(self)
+        dlg.withdraw()
         dlg.title("수동 보호 영역 추가 (마우스 드래그로 영역 지정)")
-        dlg.geometry("700x580")
+        dlg_w, dlg_h = 700, 580
+        self.update_idletasks()
+        px = self.winfo_rootx() + max(0, (self.winfo_width() - dlg_w) // 2)
+        py = self.winfo_rooty() + max(0, (self.winfo_height() - dlg_h) // 2)
+        dlg.geometry(f"{dlg_w}x{dlg_h}+{px}+{py}")
         dlg.transient(self)
+        dlg.deiconify()
         dlg.grab_set()
 
         orig_w, orig_h = self.current_before_img.size
