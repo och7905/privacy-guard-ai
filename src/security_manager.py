@@ -4,20 +4,17 @@ security_manager.py - 로컬 보안 경로 격리 및 민감 로그 마스킹 �
 역할:
     1. 프로젝트 루트 기준 격리 폴더(`test_samples/`, `outputs/`, `local_vault/`) 경로 관리
     2. `.gitignore` 필수 보안 예외 항목 누락 여부 점검
-    3. 로그/UI 출력 시 Windows 사용자 계정 경로(`C:\\Users\\...`), API 키, 토큰 문자열 자동 마스킹
-    4. `.env` 환경변수 안전 로드
+    3. 로그/UI 출력 시 Windows 사용자 계정 경로(`C:\\Users\\...`), 키·토큰 형태 문자열 자동 마스킹
+
+앱은 100% 온디바이스로 동작하며 외부 API 키를 저장·로드하지 않습니다.
 """
 
 from __future__ import annotations
 
-import os
 import re
 from datetime import datetime
-import json
 from pathlib import Path
-from typing import Any, Iterable
-
-from dotenv import load_dotenv
+from typing import Iterable
 
 # 프로젝트 루트 및 격리 디렉터리 정의 (절대 경로 하드코딩 금지)
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -27,7 +24,6 @@ MASKED_OUTPUT_DIR: Path = OUTPUTS_DIR / "masked"
 AI_REPLACED_OUTPUT_DIR: Path = OUTPUTS_DIR / "ai_replaced"
 LOCAL_VAULT_DIR: Path = PROJECT_ROOT / "local_vault"
 LOCAL_MODELS_DIR: Path = LOCAL_VAULT_DIR / "models"
-VAULT_CONFIG_PATH: Path = LOCAL_VAULT_DIR / "config.json"
 GITIGNORE_PATH: Path = PROJECT_ROOT / ".gitignore"
 
 SUPPORTED_SAMPLE_EXTENSIONS: tuple[str, ...] = (
@@ -166,57 +162,3 @@ def safe_log(message: str, level: str = "INFO") -> str:
     clean_msg = mask_sensitive_text(message)
     return f"[{ts}] [{level.upper()}] {clean_msg}"
 
-
-def load_vault_config() -> dict[str, Any]:
-    """`local_vault/config.json`에서 로컬 보안 설정을 안전하게 로드합니다."""
-    if not VAULT_CONFIG_PATH.is_file():
-        return {}
-    try:
-        data = json.loads(VAULT_CONFIG_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def save_api_key_to_vault(gemini_api_key: str) -> Path:
-    """
-    입력받은 Gemini API 키를 `local_vault/config.json`에 저장합니다.
-    (`local_vault/`와 `config.json`은 `.gitignore`로 Git 추적에서 제외됨)
-    """
-    ensure_isolated_dirs()
-    config = load_vault_config()
-    config["gemini_api_key"] = gemini_api_key.strip()
-    VAULT_CONFIG_PATH.write_text(
-        json.dumps(config, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    return VAULT_CONFIG_PATH
-
-
-def load_api_keys() -> dict[str, str | None]:
-    """
-    `local_vault/config.json`을 최우선으로 확인하고, 없으면 `.env` 및 OS 환경변수에서
-    API 키를 로드합니다. (Placeholder 값인 `your_*_here` 등은 None으로 취급)
-    """
-    env_path = PROJECT_ROOT / ".env"
-    if env_path.is_file():
-        load_dotenv(dotenv_path=env_path, override=False)
-    else:
-        load_dotenv(override=False)
-
-    def _clean_key(val: str | None) -> str | None:
-        if not val:
-            return None
-        stripped = val.strip()
-        if not stripped or stripped.startswith("your_") or stripped.endswith("_here") or set(stripped) == {"*"}:
-            return None
-        return stripped
-
-    vault = load_vault_config()
-    vault_gemini = _clean_key(str(vault.get("gemini_api_key", "")) if vault.get("gemini_api_key") else None)
-    vault_openai = _clean_key(str(vault.get("openai_api_key", "")) if vault.get("openai_api_key") else None)
-
-    return {
-        "gemini_api_key": vault_gemini or _clean_key(os.getenv("GEMINI_API_KEY")),
-        "openai_api_key": vault_openai or _clean_key(os.getenv("OPENAI_API_KEY")),
-    }

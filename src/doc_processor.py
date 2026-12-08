@@ -18,6 +18,7 @@ from datetime import datetime
 import io
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Any, Sequence
 import zipfile
 
@@ -65,6 +66,30 @@ SUPPORTED_ALL_EXTS: frozenset[str] = SUPPORTED_IMAGE_EXTS | SUPPORTED_DOC_EXTS
 
 _MAX_ZIP_ENTRIES = 40
 _MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024  # 100 MB
+_ZIP_STAGING_PREFIX = "_zip_staging"
+
+
+def cleanup_stale_zip_staging() -> tuple[int, int]:
+    """
+    이전 실행(비정상 종료 등)이나 구버전이 남긴 `local_vault/_zip_staging*` 임시 폴더를 정리합니다.
+    삭제 실패(파일 잠금 등)가 있어도 예외를 내지 않고 `(삭제 성공 수, 남은 수)`를 반환합니다.
+    """
+    removed = 0
+    remaining = 0
+    try:
+        if not LOCAL_VAULT_DIR.is_dir():
+            return (0, 0)
+        for entry in LOCAL_VAULT_DIR.iterdir():
+            if not (entry.is_dir() and entry.name.startswith(_ZIP_STAGING_PREFIX)):
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            if entry.exists():
+                remaining += 1
+            else:
+                removed += 1
+    except Exception:
+        pass
+    return (removed, remaining)
 
 
 class DocumentProcessError(Exception):
@@ -817,10 +842,13 @@ class DocumentProcessor:
             raise DocumentProcessError(f"손상되었거나 유효하지 않은 ZIP 압축파일입니다 ({exc})") from exc
 
         ensure_isolated_dirs()
-        staging_dir = LOCAL_VAULT_DIR / "_zip_staging"
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        staging_dir.mkdir(parents=True, exist_ok=True)
+        # 항목별 고유 임시 폴더: 로드가 끝나면(성공/예외 모두) finally에서 반드시 삭제.
+        # 이후 내보내기는 메모리에 보관된 데이터만 사용하므로 추출본이 디스크에 남지 않음.
+        try:
+            staging_dir = Path(tempfile.mkdtemp(prefix=_ZIP_STAGING_PREFIX + "_", dir=LOCAL_VAULT_DIR))
+        except Exception as exc:
+            zf.close()
+            raise DocumentProcessError(f"임시 작업 폴더를 만들 수 없습니다 ({exc})") from exc
 
         pages: list[DocPageUnit] = []
         child_records: list[dict[str, Any]] = []
@@ -878,7 +906,6 @@ class DocumentProcessor:
                         {
                             "arcname": norm_name,
                             "kind": "image",
-                            "staged_path": staged_path,
                             "page_range": (start_p, start_p + 1),
                         }
                     )
@@ -900,6 +927,7 @@ class DocumentProcessor:
                     )
         finally:
             zf.close()
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
         if not pages:
             if encrypted_count > 0:
@@ -910,7 +938,7 @@ class DocumentProcessor:
             source_path=path,
             format_ext=".zip",
             pages=pages,
-            raw_payload={"children": child_records, "staging_dir": staging_dir},
+            raw_payload={"children": child_records},
             warnings=warnings,
         )
 
@@ -922,10 +950,26 @@ class DocumentProcessor:
         sanitizer: ImageSanitizer,
         out_path: Path,
     ) -> None:
-        staging_dir: Path = bundle.raw_payload["staging_dir"]
-        out_staging = staging_dir / "_sanitized_out"
-        out_staging.mkdir(parents=True, exist_ok=True)
+        # 하위 문서 임시 출력 전용 폴더 — 내보내기가 끝나면(성공/예외 모두) 삭제
+        out_staging = Path(
+            tempfile.mkdtemp(prefix=_ZIP_STAGING_PREFIX + "_out_", dir=LOCAL_VAULT_DIR)
+        )
+        try:
+            self._write_sanitized_zip(
+                bundle, resolved_modes, detector, sanitizer, out_path, out_staging
+            )
+        finally:
+            shutil.rmtree(out_staging, ignore_errors=True)
 
+    def _write_sanitized_zip(
+        self,
+        bundle: LoadedDocumentBundle,
+        resolved_modes: dict[int, dict[str, str]],
+        detector: PrivacyDetector,
+        sanitizer: ImageSanitizer,
+        out_path: Path,
+        out_staging: Path,
+    ) -> None:
         with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
             for rec in bundle.raw_payload["children"]:
                 arcname: str = rec["arcname"]

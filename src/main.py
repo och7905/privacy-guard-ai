@@ -41,6 +41,7 @@ from src.doc_processor import (
     DocumentProcessError,
     DocumentProcessor,
     LoadedDocumentBundle,
+    cleanup_stale_zip_staging,
     is_multi_format_document,
 )
 from src.sanitizer import ImageSanitizer, SanitizeMode, SanitizeResult
@@ -429,6 +430,16 @@ class PrivacyGuardApp(ctk.CTk):
             self.append_log(f".gitignore 누락 항목 발견: {', '.join(missing)}", level="WARN")
         else:
             self.append_log("로컬 보안 경로 격리 및 .gitignore 검증 완료.")
+
+        removed_cnt, remain_cnt = cleanup_stale_zip_staging()
+        if removed_cnt:
+            self.append_log(f"이전 실행의 ZIP 임시 폴더 {removed_cnt}개를 정리했습니다.")
+        if remain_cnt:
+            self.append_log(
+                f"ZIP 임시 폴더 {remain_cnt}개를 삭제하지 못했습니다(파일 사용 중일 수 있음). "
+                "local_vault/_zip_staging* 폴더를 수동으로 삭제해 주세요.",
+                level="WARN",
+            )
 
         self.append_log(
             f"온디바이스 로컬 탐지 엔진 준비 완료 (외부 API 전송 없음) -> {self.detector.get_engine_status_summary()}"

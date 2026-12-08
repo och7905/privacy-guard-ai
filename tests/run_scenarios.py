@@ -22,6 +22,7 @@ from src.detector import PrivacyDetector
 from src.doc_processor import (
     DocumentProcessError,
     DocumentProcessor,
+    cleanup_stale_zip_staging,
     create_synthetic_test_pdf,
     is_pdf_file,
 )
@@ -278,6 +279,35 @@ def run_extended_formats_test(
         raise AssertionError("손상된 .docx에서 DocumentProcessError가 발생해야 합니다.")
     except DocumentProcessError as exc:
         print(safe_log(f"[예외방어 검증 OK] 손상 문서 안전 차단: {exc}"))
+
+    # 7) ZIP 임시 추출 폴더 자동 정리 검증 (정상 / 내부 손상 파일 예외 / 잔여 폴더)
+    def _staging_dirs() -> list[Path]:
+        return [p for p in LOCAL_VAULT_DIR.glob("_zip_staging*") if p.is_dir()]
+
+    cleanup_stale_zip_staging()
+    assert not _staging_dirs(), "사전 정리 후에도 ZIP 임시 폴더가 남아 있습니다."
+
+    bad_zip = work_dir / "zip_with_corrupt_child.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("docs/broken.docx", b"corrupted_zip_header_bytes")
+    try:
+        processor.load_document_bundle(bad_zip, detector, sanitizer)
+        raise AssertionError("내부에 손상 문서가 있는 ZIP에서 예외가 발생해야 합니다.")
+    except DocumentProcessError:
+        pass
+    assert not _staging_dirs(), "예외 발생 후 ZIP 임시 폴더가 정리되지 않았습니다."
+
+    ok_bundle = processor.load_document_bundle(zip_path, detector, sanitizer)
+    assert not _staging_dirs(), "ZIP 로드 완료 후 임시 폴더가 남아 있습니다."
+    processor.export_sanitized_bundle(ok_bundle, page_modes={}, detector=detector, sanitizer=sanitizer)
+    assert not _staging_dirs(), "ZIP 내보내기 완료 후 임시 폴더가 남아 있습니다."
+
+    stale = LOCAL_VAULT_DIR / "_zip_staging_stale_test"
+    stale.mkdir(exist_ok=True)
+    (stale / "leftover.txt").write_text("stale", encoding="utf-8")
+    removed_n, remain_n = cleanup_stale_zip_staging()
+    assert removed_n >= 1 and remain_n == 0 and not _staging_dirs()
+    print(safe_log("[ZIP 임시 폴더 정리 검증 OK] 정상·예외·잔여 폴더 모두 자동 정리됨"))
 
 
 def main() -> None:

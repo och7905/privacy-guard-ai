@@ -22,7 +22,6 @@ from src.security_manager import (
     AI_REPLACED_OUTPUT_DIR,
     MASKED_OUTPUT_DIR,
     ensure_isolated_dirs,
-    load_api_keys,
 )
 
 
@@ -160,9 +159,6 @@ class ImageSanitizer:
 
     def __init__(self, mosaic_block_size: int = 16) -> None:
         self.mosaic_block_size = max(6, mosaic_block_size)
-        keys = load_api_keys()
-        self.gemini_api_key = keys.get("gemini_api_key")
-        self.openai_api_key = keys.get("openai_api_key")
 
     @staticmethod
     def _normalize_mode(raw_mode: str | SanitizeMode) -> SanitizeMode:
@@ -239,7 +235,7 @@ class ImageSanitizer:
         self, image: Image.Image, region: DetectedRegion
     ) -> Image.Image | None:
         """
-        외부 생성형 AI 인페인팅 API(Gemini Imagen / OpenAI Images Edit / Stability) 연동 훅.
+        로컬 생성형 인페인팅 모델 연동용 확장 훅 (현재 미구현: 항상 None을 반환하며 외부 API는 호출하지 않음).
         """
         _ = (image, region)
         return None
