@@ -1,0 +1,44 @@
+# Sensitive test sample images & generated outputs (NEVER commit real PII)
+test_samples/
+outputs/
+
+# Local security vault, auth sessions, cookies & secrets
+local_vault/
+browser_profile/
+cookies/
+*.cookie
+config.json
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Build artifacts & Python caches
+build/
+dist/
+*.spec
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Agent temporary work folders & OS/Editor metadata
+.agent_skills/
+_temp_skills/
+.claude/
+.cursor/
+.skills/
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
