@@ -110,7 +110,7 @@ flowchart LR
   - 이미지는 픽셀만 새 이미지에 복사해 저장하므로 EXIF(GPS 포함)가 남지 않습니다.
 - **`src/doc_processor.py`** — 포맷별 로드/내보내기(`load_document_bundle`, `export_sanitized_bundle`)와 예외 처리(암호화·손상·빈 파일은 `DocumentProcessError`로 안내).
 - **`src/sns_preview.py`** — 공유 전·후 비교 카드와 4분할 KPI(직접 개인정보 / 위치·기관 단서 / 초상권 얼굴 / 적용 기법).
-- **`src/main.py`** — CustomTkinter 데스크톱 GUI(1150×760): 샘플·파일 열기, 활용 시나리오 선택(공문·문서 / SNS 단서 / 초상권(현장)), 일괄 프리셋, `+ 수동 추가`(드래그로 영역 지정), 페이지 이동, 비교·시연 탭, 보안 로그.
+- **`src/main.py`** — CustomTkinter 배포용 데스크톱 GUI(1150×760): 내 파일 열기(이미지·PDF·DOCX·PPTX·TXT·MD·CSV·ZIP), 활용 시나리오 필터(공문·문서 / SNS 단서 / 초상권(현장)), 일괄 프리셋, `+ 수동 추가`(드래그로 영역 지정), 페이지 이동, 비교·공유 시연 탭, 보안 로그. (테스트용 샘플 버튼 없음)
 
 ### 3.4 로컬 격리 및 Zero-Trust 지향 설계 (`src/security_manager.py`, `.gitignore`)
 
@@ -146,7 +146,7 @@ flowchart LR
 
 | 단계 | 대상 | 확인 내용 |
 | :-: | :--- | :--- |
-| 1 | `01` 대학 재학 증명서, `02` 통장사본, `03` 주민등록증, `04` 운전면허증, `05` 간판 셀카 (`resolve_scenario_sample()`이 `.jpg`/`.pdf` 등 확장자를 자동 매칭) | 직접 개인정보·맥락 단서 탐지, 모자이크/AI 대체 적용, `outputs/` 저장 |
+| 1 | `01` 대학 재학 증명서, `02` 통장사본, `03` 주민등록증, `04` 운전면허증, `05` 간판 셀카 (`tests/run_scenarios.py`의 `resolve_scenario_sample()`이 `.jpg`/`.pdf` 등 확장자를 자동 매칭) | 직접 개인정보·맥락 단서 탐지, 모자이크/AI 대체 적용, `outputs/` 저장 |
 | 2 | 합성 2페이지 PDF | 렌더링 → 페이지별 보정 → 병합 PDF 재생성 및 페이지 수 검증 |
 | 3 | 실행 시 자동 생성되는 `.txt`, `.md`, `.csv`(CP949), `.docx`(표+삽입 이미지), `.pptx`(표+삽입 그림), `.zip` | 탐지 건수 > 0, 출력 파일 생성, 손상 `.docx`에 대한 안전 차단, ZIP 임시 폴더가 정상·예외(내부 손상 파일)·잔여 폴더 상황에서 모두 정리되는지 확인 |
 
@@ -168,7 +168,7 @@ python src/main.py              # 데스크톱 앱 실행
 python tests/run_scenarios.py   # 시나리오·포맷 일괄 점검
 ```
 
-사용 순서: 샘플 버튼 또는 `📂 파일 열기` → 활용 시나리오 선택 → 항목별 보호 방식 지정(또는 일괄 프리셋·`+ 수동 추가`) → `✨ 선택 보정 실행 및 저장` → `원본 vs 보정 비교` / `공유 전 시연` 탭에서 확인.
+사용 순서: `📂 파일 열기 (이미지·문서·ZIP)` → 활용 시나리오 선택(`공문·문서` / `SNS 단서` / `초상권(현장)`) → 항목별 보호 방식 지정(또는 일괄 프리셋·`+ 수동 추가`) → `✨ 선택 보정 실행 및 저장` → `원본 vs 보정 비교` / `공유 전 시연 (SNS·현장·문서)` 탭에서 확인.
 
 ### 5.3 현재 한계
 
@@ -209,7 +209,7 @@ privacy-guard-ai/
 │   └── business_model.md
 ├── tests/
 │   └── run_scenarios.py
-├── test_samples/              # [Git 제외] 개인 테스트 샘플
+├── test_samples/              # [Git 제외] 개발자 스모크 테스트 전용 샘플 (앱 본체 미사용)
 ├── outputs/                   # [Git 제외] masked/, ai_replaced/
 └── local_vault/               # [Git 제외] models/(ONNX), 임시 작업 폴더(자동 정리)
 ```

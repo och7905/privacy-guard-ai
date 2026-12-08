@@ -2,7 +2,7 @@
 security_manager.py - 로컬 보안 경로 격리 및 민감 로그 마스킹 모듈
 
 역할:
-    1. 프로젝트 루트 기준 격리 폴더(`test_samples/`, `outputs/`, `local_vault/`) 경로 관리
+    1. 프로젝트 루트 기준 격리 폴더(`outputs/`, `local_vault/`) 경로 관리
     2. `.gitignore` 필수 보안 예외 항목 누락 여부 점검
     3. 로그/UI 출력 시 Windows 사용자 계정 경로(`C:\\Users\\...`), 키·토큰 형태 문자열 자동 마스킹
 
@@ -18,7 +18,6 @@ from typing import Iterable
 
 # 프로젝트 루트 및 격리 디렉터리 정의 (절대 경로 하드코딩 금지)
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
-TEST_SAMPLES_DIR: Path = PROJECT_ROOT / "test_samples"
 OUTPUTS_DIR: Path = PROJECT_ROOT / "outputs"
 MASKED_OUTPUT_DIR: Path = OUTPUTS_DIR / "masked"
 AI_REPLACED_OUTPUT_DIR: Path = OUTPUTS_DIR / "ai_replaced"
@@ -26,15 +25,12 @@ LOCAL_VAULT_DIR: Path = PROJECT_ROOT / "local_vault"
 LOCAL_MODELS_DIR: Path = LOCAL_VAULT_DIR / "models"
 GITIGNORE_PATH: Path = PROJECT_ROOT / ".gitignore"
 
-SUPPORTED_SAMPLE_EXTENSIONS: tuple[str, ...] = (
-    ".jpg", ".jpeg", ".png", ".webp", ".bmp",
-    ".pdf", ".docx", ".pptx", ".txt", ".md", ".csv", ".zip",
-)
-
 REQUIRED_GITIGNORE_ENTRIES: tuple[str, ...] = (
     "test_samples/",
     "outputs/",
     "local_vault/",
+    "models/",
+    "*.onnx",
     "browser_profile/",
     "config.json",
     ".env",
@@ -58,13 +54,12 @@ _API_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 def ensure_isolated_dirs() -> dict[str, Path]:
     """
-    민감 이미지 및 로컬 보안 금고 디렉터리가 존재하도록 보장합니다.
+    로컬 결과/모델 폴더가 존재하도록 보장합니다. (샘플 폴더는 만들지 않음)
 
     Returns:
         주요 격리 디렉터리 경로 매핑 딕셔너리.
     """
     dirs = {
-        "test_samples": TEST_SAMPLES_DIR,
         "masked": MASKED_OUTPUT_DIR,
         "ai_replaced": AI_REPLACED_OUTPUT_DIR,
         "local_vault": LOCAL_VAULT_DIR,
@@ -73,24 +68,6 @@ def ensure_isolated_dirs() -> dict[str, Path]:
     for path in dirs.values():
         path.mkdir(parents=True, exist_ok=True)
     return dirs
-
-
-def resolve_scenario_sample(stem_or_filename: str) -> Path:
-    """
-    `test_samples/` 내에서 시나리오 파일의 확장자(`.jpg`, `.png`, `.pdf` 등)를 자동 탐색해 반환합니다.
-    (예: `03_id_card.jpg` 대신 `03_id_card.pdf`가 배치되어 있으면 해당 PDF 경로를 반환)
-    """
-    candidate = TEST_SAMPLES_DIR / stem_or_filename
-    if candidate.is_file() and candidate.stat().st_size > 0:
-        return candidate
-
-    stem = Path(stem_or_filename).stem
-    for ext in SUPPORTED_SAMPLE_EXTENSIONS:
-        alt = TEST_SAMPLES_DIR / f"{stem}{ext}"
-        if alt.is_file() and alt.stat().st_size > 0:
-            return alt
-
-    return candidate
 
 
 def verify_gitignore_security(
@@ -103,7 +80,8 @@ def verify_gitignore_security(
         누락된 항목 리스트 (모두 포함되어 있으면 빈 리스트).
     """
     if not GITIGNORE_PATH.is_file():
-        return list(required_entries)
+        # 설치형/패키징 배포 본에는 .gitignore가 없을 수 있으므로(소스 체크아웃이 아님) 점검을 건너뜀다.
+        return []
 
     lines = {
         line.strip()

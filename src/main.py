@@ -1,18 +1,18 @@
 """
-main.py - Privacy Guard AI 2단계 프로토타입 CustomTkinter 데스크톱 GUI
+main.py - Privacy Guard AI 통합 온디바이스 비식별화 데스크톱 GUI (CustomTkinter)
 
 구성:
     - 창 크기: 1150x760
     - 좌측 패널:
-      * `test_samples/` 5종 빠른 선택 버튼 + 이미지/PDF 파일 열기(`*.jpg, *.png, *.webp, *.pdf`)
-      * 위험 요소 자동 탐지 실행
-      * 일괄 프리셋 버튼 3종: [전체 모자이크], [직접 개인정보만 가리기], [맥락적 위치 단서만 AI 자연 대체]
+      * 로컬 처리 상태 카드(외부 전송 없음)
+      * 파일 열기(이미지·PDF·DOCX·PPTX·TXT·MD·CSV·ZIP) 및 활용 시나리오 필터(공문·문서 / SNS 단서 / 초상권(현장))
+      * 위험 요소 자동 탐지 실행, 일괄 프리셋, `+ 수동 추가`
       * 탐지 항목별 선택 컨트롤 (`원본 유지` / `모자이크` / `AI 자연 대체`)
-      * 선택 보정 실행 및 저장 (이미지는 PNG, PDF는 보정된 전체 페이지 병합 PDF로 저장)
+      * 선택 보정 실행 및 저장 (결과는 로컬 `outputs/`에 저장)
     - 우측 메인:
-      * 상단 우측 PDF 페이지 이동 컨트롤 (`◀ 이전`, `페이지 N / M`, `다음 ▶`)
-      * [원본 vs 보정 비교] 탭, [실제 SNS 피드 시연] 탭 (보안 리포트 배지 포함)
-    - 하단 패널: 개인 경로/API 키 자동 마스킹 안전 로그 콘솔
+      * 문서·ZIP 단위 이동 컨트롤 (`◀ 이전`, `페이지 N / M`, `다음 ▶`)
+      * [원본 vs 보정 비교] 탭, [공유 전 시연 (SNS·현장·문서)] 탭
+    - 하단 패널: 개인 경로·키 형태 문자열이 자동 마스킹되는 안전 로그 콘솔
 """
 
 from __future__ import annotations
@@ -38,6 +38,8 @@ from src.detector import (
     RiskLevel,
 )
 from src.doc_processor import (
+    SUPPORTED_ALL_EXTS,
+    SUPPORTED_IMAGE_EXTS,
     DocumentProcessError,
     DocumentProcessor,
     LoadedDocumentBundle,
@@ -47,31 +49,24 @@ from src.doc_processor import (
 from src.sanitizer import ImageSanitizer, SanitizeMode, SanitizeResult
 from src.security_manager import (
     ensure_isolated_dirs,
-    resolve_scenario_sample,
     safe_log,
     to_safe_display_path,
     verify_gitignore_security,
 )
 from src.sns_preview import SNSFeedPreviewFrame, build_sns_post_data
 
-
-QUICK_SAMPLES: tuple[tuple[str, str], ...] = (
-    ("01 대학 재학 증명서", "01_university_certificate.jpg"),
-    ("02 통장사본", "02_bankbook_copy.jpg"),
-    ("03 주민등록증", "03_id_card.jpg"),
-    ("04 운전면허증", "04_driver_license.jpg"),
-    ("05 간판 셀카", "05_selfie_with_signboard.jpg"),
-)
+EMPTY_GUIDE_TEXT = "파일을 열어 위험 요소 자동 탐지를 실행하세요 (100% 로컬 처리)"
+SUPPORTED_FORMATS_TEXT = "지원: 이미지 · PDF · DOCX · PPTX · TXT · MD · CSV · ZIP"
 
 
 class PrivacyGuardApp(ctk.CTk):
-    """Privacy Guard AI 2단계(이미지 + PDF) 프로토타입 메인 데스크톱 애플리케이션."""
+    """Privacy Guard AI 메인 데스크톱 애플리케이션 (이미지·문서·ZIP 온디바이스 비식별화)."""
 
     def __init__(self) -> None:
         super().__init__()
         ensure_isolated_dirs()
 
-        self.title("Privacy Guard AI — 문서·SNS·초상권 통합 로컬 보안 프로토타입")
+        self.title("Privacy Guard AI — 문서·SNS·초상권 통합 로컬 보안")
         self.geometry("1150x760")
         self.minsize(1050, 700)
 
@@ -103,6 +98,7 @@ class PrivacyGuardApp(ctk.CTk):
 
         self._build_ui()
         self._startup_security_check()
+        self._show_initial_state()
 
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=0, minsize=390)
@@ -158,40 +154,34 @@ class PrivacyGuardApp(ctk.CTk):
         )
         self.engine_detail_lbl.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 6))
 
-        # 1) 테스트 샘플 빠른 선택 (5종) + 이미지/PDF 열기
-        sample_box = ctk.CTkFrame(left_frame, fg_color=("gray92", "gray18"), corner_radius=8)
-        sample_box.grid(row=2, column=0, sticky="ew", padx=12, pady=4)
-        sample_box.grid_columnconfigure((0, 1), weight=1)
+        # 1) 파일 열기 (이미지·문서·ZIP)
+        open_box = ctk.CTkFrame(left_frame, fg_color=("gray92", "gray18"), corner_radius=8)
+        open_box.grid(row=2, column=0, sticky="ew", padx=12, pady=4)
+        open_box.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
-            sample_box,
-            text="1. 시나리오 샘플 / 이미지·문서·ZIP 열기",
+            open_box,
+            text="1. 파일 열기",
             font=ctk.CTkFont(size=12, weight="bold"),
             anchor="w",
-        ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(6, 4))
+        ).grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 2))
 
-        for idx, (label, filename) in enumerate(QUICK_SAMPLES):
-            r = 1 + (idx // 2)
-            c = idx % 2
-            btn = ctk.CTkButton(
-                sample_box,
-                text=label,
-                height=26,
-                font=ctk.CTkFont(size=11),
-                command=lambda fn=filename: self._select_file(resolve_scenario_sample(fn)),
-            )
-            btn.grid(row=r, column=c, sticky="ew", padx=6, pady=2)
-
-        browse_btn = ctk.CTkButton(
-            sample_box,
-            text="📂 파일 열기 (문서/ZIP)",
-            height=26,
-            fg_color=("gray75", "gray30"),
-            hover_color=("gray65", "gray38"),
-            font=ctk.CTkFont(size=11),
+        self.open_btn = ctk.CTkButton(
+            open_box,
+            text="📂 파일 열기 (이미지·문서·ZIP)",
+            height=34,
+            font=ctk.CTkFont(size=13, weight="bold"),
             command=self._browse_external_file,
         )
-        browse_btn.grid(row=3, column=1, sticky="ew", padx=6, pady=(2, 6))
+        self.open_btn.grid(row=1, column=0, sticky="ew", padx=8, pady=(2, 2))
+
+        ctk.CTkLabel(
+            open_box,
+            text=SUPPORTED_FORMATS_TEXT,
+            font=ctk.CTkFont(size=10),
+            text_color="gray",
+            anchor="w",
+        ).grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 6))
 
         # 1-b) 3대 활용 시나리오 빠른 필터 / 가이드 바 (공문·문서 / SNS 단서 / 초상권(현장))
         scenario_box = ctk.CTkFrame(left_frame, fg_color=("gray92", "gray18"), corner_radius=8)
@@ -397,7 +387,8 @@ class PrivacyGuardApp(ctk.CTk):
 
         self.orig_preview_lbl = ctk.CTkLabel(
             self.compare_tab,
-            text="원본 이미지가 여기에 표시됩니다.",
+            text=EMPTY_GUIDE_TEXT,
+            wraplength=300,
             fg_color=("#F3F4F6", "#1F2937"),
             corner_radius=10,
         )
@@ -405,7 +396,8 @@ class PrivacyGuardApp(ctk.CTk):
 
         self.sanitized_preview_lbl = ctk.CTkLabel(
             self.compare_tab,
-            text="보정 완료 이미지가 여기에 표시됩니다.",
+            text="보정을 실행하면 결과가 여기에 표시됩니다.",
+            wraplength=300,
             fg_color=("#F3F4F6", "#1F2937"),
             corner_radius=10,
         )
@@ -445,7 +437,56 @@ class PrivacyGuardApp(ctk.CTk):
             f"온디바이스 로컬 탐지 엔진 준비 완료 (외부 API 전송 없음) -> {self.detector.get_engine_status_summary()}"
         )
 
+    def _show_regions_message(self, message: str) -> None:
+        """탐지 항목 리스트 영역에 안내 문구만 표시합니다 (초기 상태, 파일 오류 등)."""
+        for widget in self.regions_scroll.winfo_children():
+            widget.destroy()
+        self.region_mode_vars.clear()
+        ctk.CTkLabel(
+            self.regions_scroll,
+            text=message,
+            font=ctk.CTkFont(size=11),
+            text_color="gray",
+            wraplength=310,
+            justify="left",
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=8, pady=12)
+
+    def _show_initial_state(self) -> None:
+        """파일이 선택되지 않은 초기 상태의 안내 화면을 표시합니다."""
+        self.doc_type_lbl.configure(text="미리보기: 파일 대기 중")
+        self._show_regions_message(f"{EMPTY_GUIDE_TEXT}\n\n{SUPPORTED_FORMATS_TEXT}")
+        self._update_pdf_nav_controls()
+        self._refresh_compare_views()
+        self._refresh_sns_preview()
+
     def _select_file(self, path: Path) -> None:
+        # 사전 검증: 지원하지 않는 형식·빈 파일·손상 이미지는 현재 작업 상태를 바꾸지 않고 안내만 남긴다.
+        ext = path.suffix.lower()
+        if ext not in SUPPORTED_ALL_EXTS:
+            self.append_log(f"지원하지 않는 파일 형식입니다: {ext or '(확장자 없음)'} — {SUPPORTED_FORMATS_TEXT}", level="WARN")
+            return
+        try:
+            if not path.is_file():
+                self.append_log(f"파일을 찾을 수 없습니다: {to_safe_display_path(path)}", level="WARN")
+                return
+            if path.stat().st_size == 0:
+                self.append_log(f"빈 파일(0 byte)입니다: {to_safe_display_path(path)}", level="WARN")
+                return
+        except OSError as exc:
+            self.append_log(f"파일에 접근할 수 없습니다: {exc}", level="WARN")
+            return
+        if ext in SUPPORTED_IMAGE_EXTS:
+            try:
+                with Image.open(path) as probe:
+                    probe.verify()
+            except Exception as exc:
+                self.append_log(
+                    f"이미지를 열 수 없습니다(손상되었거나 이미지가 아님): {to_safe_display_path(path)} ({exc})",
+                    level="WARN",
+                )
+                return
+
         self.current_file_path = path
         self.is_pdf_mode = is_multi_format_document(path)
         self.doc_bundle = None
@@ -481,15 +522,7 @@ class PrivacyGuardApp(ctk.CTk):
                 self.doc_type_lbl.configure(text="미리보기 모드: 파일 로드 오류")
                 self.append_log(f"문서 열기 안내: {exc}", level="WARN")
                 self._update_pdf_nav_controls()
-                self._populate_region_controls(
-                    DetectionResult(
-                        image_path=path,
-                        image_width=800,
-                        image_height=600,
-                        overall_risk_level=RiskLevel.LOW,
-                        detection_mode="error_safe",
-                    )
-                )
+                self._show_regions_message(f"⚠️ 파일을 열 수 없습니다.\n{exc}\n\n다른 파일을 열어 주세요.")
                 self._refresh_compare_views()
                 self._refresh_sns_preview()
                 return
@@ -497,6 +530,7 @@ class PrivacyGuardApp(ctk.CTk):
                 self.doc_type_lbl.configure(text="미리보기 모드: 파일 로드 오류")
                 self.append_log(f"문서 처리 중 예외 발생: {exc}", level="ERROR")
                 self._update_pdf_nav_controls()
+                self._show_regions_message("⚠️ 문서 처리 중 오류가 발생했습니다. 보안 로그를 확인하세요.")
                 self._refresh_compare_views()
                 self._refresh_sns_preview()
                 return
@@ -562,7 +596,7 @@ class PrivacyGuardApp(ctk.CTk):
 
     def _run_detection_for_current_page(self) -> None:
         if self.current_file_path is None:
-            self.append_log("먼저 좌측에서 샘플 또는 이미지/PDF 파일을 선택하세요.", level="WARN")
+            self.append_log("먼저 좌측의 '파일 열기'로 분석할 파일을 선택하세요.", level="WARN")
             return
 
         if self.is_pdf_mode:
@@ -981,7 +1015,7 @@ class PrivacyGuardApp(ctk.CTk):
                 self.append_log(f"원본 미리보기 갱신 오류: {exc}", level="WARN")
         else:
             try:
-                self.orig_preview_lbl.configure(image="", text="원본 이미지가 여기에 표시됩니다.")
+                self.orig_preview_lbl.configure(image="", text=EMPTY_GUIDE_TEXT)
             except Exception:
                 pass
             self._before_ctk_img = None
@@ -1000,7 +1034,7 @@ class PrivacyGuardApp(ctk.CTk):
                 self.append_log(f"보정 미리보기 갱신 오류: {exc}", level="WARN")
         else:
             try:
-                self.sanitized_preview_lbl.configure(image="", text="보정 완료 이미지가 여기에 표시됩니다.")
+                self.sanitized_preview_lbl.configure(image="", text="보정을 실행하면 결과가 여기에 표시됩니다.")
             except Exception:
                 pass
             self._after_ctk_img = None

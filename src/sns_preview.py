@@ -67,7 +67,7 @@ def build_sns_post_data(
             after_location="🛡️ 비식별화 보호 완료",
             caption="공문·증명서, SNS 일상 사진, 현장스케치·행사 사진을 열면 온디바이스 로컬 AI가 개인정보·위치 단서·초상권을 자동 분석합니다.",
             hashtags=["#PrivacyGuardAI", "#문서보안", "#초상권보호", "#온디바이스AI"],
-            security_report_badge="⏳ 파일 또는 샘플을 선택해 로컬 보안 점검을 시작하세요",
+            security_report_badge="⏳ 파일을 열어 위험 요소 자동 탐지를 실행하세요 (100% 로컬 처리)",
         )
 
     name = detection_result.image_path.name.lower()

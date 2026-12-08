@@ -20,6 +20,7 @@ if str(_ROOT) not in sys.path:
 
 from src.detector import PrivacyDetector
 from src.doc_processor import (
+    SUPPORTED_ALL_EXTS,
     DocumentProcessError,
     DocumentProcessor,
     cleanup_stale_zip_staging,
@@ -29,12 +30,28 @@ from src.doc_processor import (
 from src.sanitizer import ImageSanitizer
 from src.security_manager import (
     LOCAL_VAULT_DIR,
+    PROJECT_ROOT,
     ensure_isolated_dirs,
-    resolve_scenario_sample,
     safe_log,
     to_safe_display_path,
     verify_gitignore_security,
 )
+
+# 개발자 전용 스모크 테스트용 샘플 위치 (앱 본체에는 샘플 기능이 없음, Git 제외 폴더)
+TEST_SAMPLES_DIR = PROJECT_ROOT / "test_samples"
+
+
+def resolve_scenario_sample(stem_or_filename: str) -> Path:
+    """`test_samples/`에서 시나리오 파일을 확장자 무관하게 찾아 반환합니다 (없으면 기본 후보 경로)."""
+    candidate = TEST_SAMPLES_DIR / stem_or_filename
+    if candidate.is_file() and candidate.stat().st_size > 0:
+        return candidate
+    stem = Path(stem_or_filename).stem
+    for ext in sorted(SUPPORTED_ALL_EXTS):
+        alt = TEST_SAMPLES_DIR / f"{stem}{ext}"
+        if alt.is_file() and alt.stat().st_size > 0:
+            return alt
+    return candidate
 
 
 SCENARIO_FILES: tuple[tuple[str, str, str], ...] = (
